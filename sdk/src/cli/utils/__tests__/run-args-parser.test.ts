@@ -6,6 +6,11 @@ import { RunMode, Complexity } from '../../../orchestrator/types'
 // ─── parseRunArgs ────────────────────────────────────────────────────────────
 
 describe('parseRunArgs', () => {
+  it('enables automatic Dreaming evaluation only by explicit flag', () => {
+    expect(parseRunArgs([]).autoEvaluateDreaming).toBeUndefined()
+    expect(parseRunArgs(['--auto-evaluate-dreaming']).autoEvaluateDreaming).toBe(true)
+  })
+
   describe('--run', () => {
     it('selects a QA run for development correction', () => {
       expect(parseRunArgs(['--run', 'orders-20260911']).runId).toBe('orders-20260911')
@@ -124,6 +129,14 @@ describe('parseRunArgs', () => {
 // ─── resolveMode ─────────────────────────────────────────────────────────────
 
 describe('resolveMode', () => {
+  it.each([RunMode.THINKING, RunMode.DEEP_THINKING])('enables automatic Dreaming for %s', mode => {
+    expect(resolveMode(mode).autoEvaluateDreaming).toBe(true)
+  })
+
+  it.each([RunMode.QUICK, RunMode.FAST])('does not enable automatic Dreaming by default for %s', mode => {
+    expect(resolveMode(mode).autoEvaluateDreaming).toBe(false)
+  })
+
   it('keeps AUTO complexity for undefined mode fallback', () => {
     const r = resolveMode(undefined)
     expect(r.complexity).toBe(Complexity.AUTO)

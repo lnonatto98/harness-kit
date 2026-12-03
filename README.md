@@ -85,10 +85,18 @@ The Foundation Triad forms a closed, self-sustaining loop that transforms raw re
                                        │
                                        ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ 4. SYNC LIVING MEMORY                                                       │
+│ 4. REVIEW DELIVERY EVIDENCE                                                 │
+│    `project-dreaming` reviews the delivery and records test hypotheses      │
+└──────────────────────────────────────┬──────────────────────────────────────┘
+                                       │
+                                       ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ 5. SYNC LIVING MEMORY                                                       │
 │    `project-memory` updates `docs/feature/*.md` and `.graph.json` indexes   │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
+
+After delivery, you can request `dream-evaluator` to compare a hypothesis on a distinct task. Validated test-selection guidance can then be added to the feature documentation by `project-memory`. See [Project Dreaming](docs/workflow/PROJECT-DREAMING.md) for the complete process.
 
 ---
 
@@ -126,8 +134,6 @@ For hands-off execution, the **`autonomous-orchestrator`** skill chains the enti
 ### 🔍 Socratic Code Review (`the-grumpy-tech-lead`)
 To expose systemic risks (N+1 queries, memory leaks, race conditions, SOLID violations), HarnessKit employs Socratic code review. Rather than providing copy-paste solutions, `the-grumpy-tech-lead` asks deep architectural questions that guide the engineer (or agent) to solve root causes.
 
-![Socratic Code Review Example](docs/assets/code-review.png)
-
 ### 🎯 Adversarial QA (`adversarial-qa`)
 An autonomous quality agent that analyzes machine-readable specifications, tests, and source code to actively probe edge cases, boundary faults, and security vulnerabilities missed by standard TDD.
 
@@ -145,6 +151,26 @@ Sessions (real work)
        ↓
  Human review & promotion
 ```
+
+---
+
+## 🌙 Project Dreaming
+
+Project Dreaming turns evidence from completed deliveries into hypotheses about which tests to choose for future changes. It reviews requirements, tests, code, and results, preserving the evidence behind each candidate; a review can also find no hypothesis or report missing evidence.
+
+```text
+Completed delivery → Review evidence → Record a test-selection hypothesis
+                                             ↓
+                            Evaluation on request in a fresh session
+                                             ↓
+                   Compare matched TDD runs with and without guidance
+                                             ↓
+                       Verify results and decide on the hypothesis
+                                             ↓
+                 Project Memory publishes validated RED guidance
+```
+
+Dream Evaluator uses a distinct task and independent verification to assess a candidate. Refuted or inconclusive results are recorded, while candidates lacking prerequisites remain pending. Future TDD runs can use published guidance when choosing tests for relevant changes. For details, see the [Project Dreaming guide](docs/workflow/PROJECT-DREAMING.md).
 
 ---
 
@@ -210,7 +236,7 @@ hrns run
 | Category | Skill | Core Function |
 | --- | --- | --- |
 | **Foundation** | **[Project Memory](skills/project-memory/SKILL.md)** (`project-memory`) | Creates and maintains persistent technical documentation (`docs/adr/`, `.digest.md`, `.graph.json`). The agent's long-term memory. |
-| **Foundation** | **[PBB Design](skills/pbb-design/SKILL.md)** (`pbb-design`) | Transforms initial scope into a traceable Product Backlog, resolving open questions interactively or through provisional autonomous assumptions. |
+| **Foundation** | **[PBB Design](skills/pbb-design/SKILL.md)** (`pbb-design`) | Turns initial scope into a `PBB-Contract: 2` Markdown backlog with evidence, commercial order, and decisions by PBI. |
 | **Foundation** | **[Scope Refinement](skills/scope-refinement/SKILL.md)** (`scope-refinement`) | DDD orchestrator. Maps Bounded Contexts, Aggregates, and Given-When-Then test scenarios before implementation. |
 | **Foundation** | **[TDD Orchestrator](skills/tdd-orchestrator/SKILL.md)** (`tdd-orchestrator`) | Enforces RED → GREEN → REFACTOR. Coordinates test-first implementation and quality gates. |
 | **Orchestration** | **[Autonomous Orchestrator](skills/autonomous-orchestrator/SKILL.md)** (`autonomous-orchestrator`) | Sovereign loop manager. Fully automates execution across planning, TDD, validation, and auto-tuning phases. |
@@ -219,6 +245,8 @@ hrns run
 | **Quality Gates** | **[Adversarial QA](skills/adversarial-qa/SKILL.md)** (`adversarial-qa`) | Executes adversarial boundary and security testing, returning structured JSON verdicts. |
 | **Quality Gates** | **[QA Orchestrator](skills/qa-orchestrator/SKILL.md)** (`qa-orchestrator`) | Collects QA inputs, designs executable scenarios, runs `hrns qa`, and summarizes runtime evidence. |
 | **Optimization** | **[Harness Tracer](skills/harness-tracer/SKILL.md)** (`harness-tracer`) | Records structured execution traces to `docs/harness-history/traces/`. |
+| **Optimization** | **[Project Dreaming](skills/project-dreaming/SKILL.md)** (`project-dreaming`) | Reviews development episodes and records test-selection hypotheses. |
+| **Optimization** | **[Dream Evaluator](skills/dream-evaluator/SKILL.md)** (`dream-evaluator`) | Explicitly compares a named hypothesis on a distinct task and submits validated guidance to Project Memory. |
 | **Optimization** | **[Harness Evaluator](skills/harness-evaluator/SKILL.md)** (`harness-evaluator`) | Computes composite quality scores and identifies Pareto frontier harness configurations. |
 | **Optimization** | **[Meta-Harness](skills/meta-harness/SKILL.md)** (`meta-harness`) | Diagnoses failure patterns across sessions and proposes targeted skill prompt improvements. |
 
@@ -229,7 +257,7 @@ hrns run
 | **[Software Architect](agents/software-architect.md)** | System Design & Refinement | DDD modeling, architectural decisions, and tactical planning. |
 | **[Developer Backend](agents/developer-backend.md)** | Backend Engineering | Robust APIs, database modeling, and server-side logic with TDD. |
 | **[Developer Frontend](agents/developer-frontend.md)** | Frontend Engineering | UI/UX implementation, accessibility, and client-side performance with TDD. |
-| **[Developer Debugging](agents/developer-debugging.md)** | Root Cause Specialist | Systematic bug investigation using the "5 Whys" methodology. |
+| **[Developer Debugging](agents/developer-debugging.md)** | Root Cause Specialist | Evidence-driven bug investigation with verified causes and proportionate diagnostic depth. |
 | **[Harness Tech Lead](agents/harness-tech-lead.md)** | Automated Code Review | Evaluates systemic risks, scalability, security, and design patterns. |
 | **[Harness QA](agents/harness-qa.md)** | Quality Assurance | Edge-case probing, contract validation, and adversarial QA testing. |
 | **[Meta-Harness Agent](agents/meta-harness-agent.md)** | Harness Optimizer | Analyzes trace history and coordinates prompt harness evolution. |
@@ -244,6 +272,7 @@ Explore the complete knowledge base inside `docs/workflow/`:
 * **[Workflow Index](docs/workflow/README.md)** — Main navigation index for documentation.
 * **[Daily Use Playbook](docs/workflow/PLAYBOOK-DAILY-USE.md)** — Step-by-step tactical guide and command flows for daily development.
 * **[Autonomous Loop Orchestration](docs/workflow/AUTONOMOUS-ORCHESTRATOR.md)** — Complete guide for running sovereign execution loops and hot-interception.
+* **[Project Dreaming](docs/workflow/PROJECT-DREAMING.md)** — Learn how delivery evidence informs test-selection hypotheses and how those hypotheses are evaluated.
 * **[Conceptual & Architectural Foundation](docs/workflow/META-HARNESS.md)** — 3-layer architecture, prompt engineering principles, and continuous optimization.
 
 ---
@@ -277,5 +306,6 @@ Your support helps fund maintenance, documentation, research, and new features.
 * **License:** MIT License — see [LICENSE](LICENSE) for details.
 
 ### References
+* Anthropic. [The components of agent memory](https://www.anthropic.com/research/components-of-agent-memory).
 * Lee, Y., Nair, R., Zhang, Q., Khattab, O., Finn, C., & Lee, K. (2026). *Meta-Harness: End-to-End Optimization of Model Harnesses*. [arXiv:2603.28052](https://arxiv.org/abs/2603.28052).
 * Birgitta Böckeler (2026). [Harness engineering for coding agent users](https://martinfowler.com/articles/harness-engineering.html).

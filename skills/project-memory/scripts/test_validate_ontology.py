@@ -29,7 +29,7 @@ class OntologyTests(unittest.TestCase):
         (self.docs / ".graph.json").write_text(json.dumps({"nodes": nodes}), encoding="utf-8")
         self.write("payments", [entity("capability:charge", "capability")], [claim()])
         self.write("rules", [entity("rule:positive", "rule")], [])
-        (self.docs / "feature/unannotated.md").write_text("# Unannotated\n", encoding="utf-8")
+        self.write_graph("unannotated", None)
 
     def write(self, name, entities, claims):
         data = dict(schema_version=1, entities=entities, claims=claims)
@@ -38,7 +38,9 @@ class OntologyTests(unittest.TestCase):
     def write_graph(self, name, data):
         graph = dict(node_id=f"feature:{name}", domain=name, implements=[], tested_by=[],
                      entrypoints=[], registration_files=[], reference_files=[],
-                     code_files=[], test_files=[], knowledge=data)
+                     code_files=[], test_files=[])
+        if data is not None:
+            graph["knowledge"] = data
         (self.docs / f"feature/{name}.md").write_text(
             f'---\nnode_id: "feature:{name}"\ndoc_type: feature\nedges: []\n---\n'
             + "```graph\n" + json.dumps(graph, separators=(',', ':')) + "\n```\n# Feature\n",
@@ -52,6 +54,35 @@ class OntologyTests(unittest.TestCase):
 
     def test_unannotated_is_reported_without_semantic_success(self):
         self.assertEqual(Validator(self.docs).validate()["without_knowledge"], ["feature:unannotated"])
+
+    def test_feature_document_limit_counts_header_graph_and_body(self):
+        path = self.docs / "feature/unannotated.md"
+        original = path.read_text(encoding="utf-8")
+        content = original.replace('"domain":"unannotated"', '"domain":"' + "é" * 11_000 + '"')
+        content += "x" * (20_000 - len(content))
+
+        path.write_bytes(content.replace("\n", "\r\n").encode("utf-8"))
+        self.assertEqual(Validator(self.docs).validate(["feature:unannotated"])["documents_checked"], 1)
+        path.write_bytes(path.read_bytes() + b"x")
+        with self.assertRaisesRegex(ValueError, r"feature:unannotated.*20,001.*20,000.*splitting"):
+            Validator(self.docs).validate(["feature:unannotated"])
+
+    def test_adr_document_limit_counts_frontmatter_and_body(self):
+        path = self.docs / "adr/architecture.md"
+        path.parent.mkdir()
+        identifier = "adr:architecture"
+        index = self.docs / ".graph.json"
+        graph = json.loads(index.read_text(encoding="utf-8"))
+        graph["nodes"].append({"id": identifier, "path": "docs/adr/architecture.md"})
+        index.write_text(json.dumps(graph), encoding="utf-8")
+        content = f'---\nnode_id: "{identifier}"\n---\n\n# Architecture\n\n'
+        content += "é" * (20_000 - len(content))
+
+        path.write_bytes(content.replace("\n", "\r\n").encode("utf-8"))
+        self.assertEqual(Validator(self.docs).validate([identifier])["documents_checked"], 1)
+        path.write_bytes(path.read_bytes() + b"x")
+        with self.assertRaisesRegex(ValueError, r"adr:architecture.*ADR document has 20,001.*20,000"):
+            Validator(self.docs).validate([identifier])
 
     def test_missing_target_and_wrong_relation_type_fail(self):
         for target in ("feature:rules#rule:missing", "capability:charge"):

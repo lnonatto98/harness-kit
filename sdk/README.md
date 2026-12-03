@@ -15,7 +15,7 @@ The orchestrator drives a feature through a fixed pipeline of phases. Each phase
                                  │
                                  ▼
   ┌──────────────────────────────────────────────────────────────────────┐
-  │  REFINEMENT  ·  pbb-design skill (optional)                          │
+  │  REFINEMENT  ·  CTO + pbb-design skill (optional)                    │
   │  Builds PBB context → questions → answers → REFINEMENT.md            │
   └──────────────────────────────┬───────────────────────────────────────┘
                                  │
@@ -305,7 +305,9 @@ hrns help settings        # show help for hrns settings
 > `--model` overrides the default for **all** phases. For per-phase model tuning, use `settings.json` instead.
 
 > [!TIP]
-> `--mode thinking` uses LOW complexity and `--mode deep_thinking` forces HIGH complexity; both enable the interactive pre-planning Socratic questionnaire (`Phase.REFINEMENT`). Use `--refine` to enable it for other modes. The grumpy tech-lead agent analyzes your project scope, surfaces architectural trade-offs into `docs/product/QUESTIONS.json`, collects human-validated choices, and consolidates them into `docs/product/REFINEMENT.md` prior to Phase A planning.
+> `--mode thinking` uses LOW complexity and `--mode deep_thinking` forces HIGH complexity; both enable the interactive pre-planning questionnaire (`Phase.REFINEMENT`). Use `--refine` to enable it for other modes. PBB discovery records questions in `docs/product/QUESTIONS.json` and consolidates the answers in `docs/product/REFINEMENT.md` before Bootstrap. Press Enter to accept a recommendation, enter a different answer, or use `/defer` or `/unknown` to leave a decision unresolved. Append an explanation after either command when useful.
+
+The generated refinement uses `PBB-Contract: 2`. Each PBI links its outcome, evidence, commercial delivery rank, and decision history. Bootstrap groups PBIs into operational features such as `F001`, whose priority and dependencies guide execution. Planning carries material pending decisions into the selected feature while refining independent supported behavior. Existing refinement documents remain usable when resuming.
 
 > [!TIP]
 > `--skip-validation` is useful for CI speed-runs or when you want to iterate on Phase B output without paying the cost of two agent reviews. All features are marked **COMPLETED** with neutral scores (TL: 1, Adv: 1) and the run proceeds directly to Phase D (state check) and then Phase E (memory).
@@ -323,7 +325,9 @@ hrns help settings        # show help for hrns settings
 > `--mode deep_thinking` forces complexity `HIGH` on Phase A, generating the full spec suite (`001`–`004`). Use it for large features or cross-domain integrations.
 
 > [!TIP]
-> `--skip-memory` skips the Phase E `project-memory` agent entirely. Use it when you want a fast cycle without writing documentation memory, for example during exploration or early prototyping.
+> `--skip-memory` skips Phase E, including Project Dreaming, automatic hypothesis evaluation, and Project Memory. Review still runs unless `--skip-validation` is set.
+
+> Thinking and Deep Thinking automatically evaluate new Dreaming hypotheses during Memory. Use `--auto-evaluate-dreaming` for other CLI modes, or `autoEvaluateDreaming: true` in `OrchestratorConfig`.
 
 > [!TIP]
 > `--skip-deploy` skips the git stage/commit/push step. Useful when you want the orchestrator to finish implementation without touching version control.
@@ -467,22 +471,20 @@ Only the fields you specify are overridden — everything else falls back to def
 
 After each run, `docs/product/tokens.jsonl` is written with one entry per agent invocation. Call `tokenReport()` or use `hrns report` to print a summary:
 
-```
+```text
 harness-kit-sdk — token report
-  model:  anthropic.claude-4-6-sonnet, anthropic.claude-4-5-haiku
+  model:  Gemini Hydrogen
 ────────────────────────────────────────────────────────────────────
-skill                           input   output  cache_r  cost
+skill                             input     output cache read
 ────────────────────────────────────────────────────────────────────
-harness-kit:autonomous-orchestrator:bootstrap        5      586   81,124  $0.2267
-scope-refinement                2,759   14,806  793,672  $2.9909
-tdd-orchestrator                1,274   16,776 1,962,417  $2.8600
-the-grumpy-tech-lead               57    3,372  287,236  $0.5543
-adversarial-qa                     57    3,323  323,149  $0.3755
-project-memory                     13    4,684  240,743  $0.7567
+planning                        125.000     18.000      1,40M
 ────────────────────────────────────────────────────────────────────
-TOTAL                           4,165   43,547 3,688,341  $7.7640
-  cache_read saved ~$11.0650
+TOTAL                           125.000     18.000      1,40M
+  With cache, you saved approximately $1.9950
+  * Estimated savings based on average rates per model family.
 ```
+
+Values of at least one million tokens are abbreviated using `M`. Cache savings are an estimate based on reference model rates and include the full ledger history. When all nonempty records use supported input accounting (Codex CLI, Claude CLI, or Claude SDK), the report also shows the percentage of input served from cache. Unsupported runners, including Gemini, or invalid token counts suppress that percentage.
 
 ---
 
@@ -529,6 +531,8 @@ Every CLI-based agent runner uses vendor-specific flags that **disable interacti
 ### HTTP server hardening
 
 When running the SDK as an HTTP daemon (`hrns serve`), apply these configurations:
+
+> **Beta:** The HTTP server is currently in beta. Its APIs and behavior may change.
 
 ```bash
 # REQUIRED: Enable authentication (default is NoAuth — no authentication)

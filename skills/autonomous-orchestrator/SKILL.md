@@ -12,13 +12,15 @@ description: Sovereign loop manager. Handles file initialization, feature lifecy
 > **What would you like to do?**
 >
 > - **`resume`** — continue from where the previous session stopped (`docs/product/` is preserved as-is)
-> - **`reset`** — discard current `docs/product/` and start a new cycle (scope will be collected next)
+> - **`reset`** — discard current `docs/product/` and start a new cycle
 
-**Step 0b — Scope collection (only when action is `reset`).** After the user picks `reset`, ASK for the scope as plain text:
+**Step 0b — Scope collection (only when action is `reset`).** Reuse scope
+already supplied by the user or CTO. If it is missing, ASK for it as plain text.
 
 > **Please describe the project scope or paste the PRD:**
 
-Store the text answer as `${scope}`.
+Store the supplied scope as `${scope}`. Read any supplied scope document under
+`docs/product/` before resetting that directory.
 
 ```
 IF user answered "resume" in Step 0a:
@@ -52,6 +54,7 @@ You do NOT write code, tests, or perform any sub-agent task.
 | `harness-kit:tdd-orchestrator` | Agent selected by the feature's `Agent` column: `developer-backend`, `developer-frontend`, `developer-qa`, or `developer-devops` (`developer-debugging` is diagnostic only) |
 | `harness-kit:adversarial-qa` | `harness-qa` |
 | `harness-kit:the-grumpy-tech-lead` | `harness-tech-lead` |
+| `harness-kit:project-dreaming` | `software-architect` (after Phase C PASS, once per owning project and feature) |
 | `harness-kit:project-memory` | `software-architect` (Phase E only) |
 
 </role>
@@ -67,13 +70,15 @@ Execute steps in order. ASK each missing value ONCE, then never again.
 **1.1 Acquire inputs (if not already present):**
 
 ```
-IF BACKLOG.md missing or empty  → ASK for project scope/PRD. Store as ${scope}.
+IF BACKLOG.md missing or empty AND scope missing → ASK for project scope/PRD. Store as ${scope}.
 IF project paths unknown        → ASK for local paths of all involved projects. Store as ${projectPaths}.
 
 Thresholds (${scoreThresholdTL} and ${scoreThresholdAdv}) and ${maxReworks} are loaded from BOOTSTRAP-CONFIG.json (default 0.70 and 2, respectively).
 ```
 
 **1.2 Synthesize backlog:**  
+For each selected project, read `docs/business/intent.md` when present. Read other business documents only when they affect backlog boundaries, priorities, or project dependencies. Locate them through `docs/.graph.json` or directly under `docs/business/` if routing is missing. Preserve the requested scope and surface material conflicts before treating them as backlog decisions.
+
 Parse `${scope}` → generate initial `BACKLOG.md` table with columns:  
 `ID | Title | Domain | Agent | Priority | Dependencies | Reworks | Score (TL) | Score (Adv) | Status`
 
@@ -81,6 +86,15 @@ Parse `${scope}` → generate initial `BACKLOG.md` table with columns:
 - `Agent`: `backend`, `frontend`, `qa`, or `devops`; infer from feature scope and project paths
 - `Reworks`: init `0` | Scores: init `-` | Status: init `NOT_STARTED`
 - **Granularity rule:** each row is one cohesive, independently testable functional module. Group related operations, tests, and supporting changes. Never create single-endpoint, single-file, test-only, or configuration-only features.
+
+When the scope contains `PBB-Contract: 2`, group PBIs by cohesive outcomes and
+identify the PBIs that affect each operational feature, including pending
+items that constrain its outcomes. Read `Delivery rank`
+with `Priority status` and keep that commercial context. Set operational
+priority and dependencies on their own evidence. Explain any conflict between
+commercial order and operational dependencies. Record pending outcomes
+with no plannable feature in the decision log.
+For unmarked scope, use the existing synthesis.
 
 **1.3 Create files (Initialize by copying templates):**
 
@@ -96,7 +110,17 @@ For each required product file in `docs/product/`, if it does not already exist,
 > `DEVELOPMENT-STATE.md` is task-level only. `Reworks`, `Score (TL)`, `Score (Adv)` are feature-level and live in `BACKLOG.md`.
 > `BOOTSTRAP-CONFIG.json` is the loop's definition of done: `scoreThresholds` + `completionCriteria.maxReworks` together determine the PASS/RETRY/BLOCK/FAIL verdict in Phase C and the completion check in Phase D.
 
+For `PBB-Contract: 2`, record the mapping from operational feature ID to PBI
+IDs and the source document path in `DECISIONS.md`. Record fully pending
+outcomes there with their PBI and question IDs. Use the existing source if
+it will remain readable on resume. If the input was inline or its path was
+removed by reset, persist that source as `docs/product/PBB.md` and record its
+path. Keep the operational backlog columns and values as defined above.
+
 **1.4 Persist runtime state:** Store `${projectPaths}`, set `${completedCycles} = 0`, `currentPhase = BOOTSTRAP`, and `activeFeatureId = null` in `BOOTSTRAP-CONFIG.json`. Preserve phase-scoped `steeringRules` when supplied.
+
+If the PBB scope has only pending outcomes, leave `activeFeatureId` empty and
+return the recorded clarifications before selecting a feature.
 
 **1.5 Optional refinement:** When refinement is enabled and `docs/product/REFINEMENT.md` is absent, run the interactive `REFINEMENT` handler once, persist its output, then continue to Phase A. Otherwise continue directly to Phase A.
 
@@ -110,19 +134,25 @@ For each required product file in `docs/product/`, if it does not already exist,
 
 ### State Transition Table
 
-> **Re-entry rule:** On crash/resume, first honor a valid persisted `BOOTSTRAP-CONFIG.json.currentPhase` other than `HALTED`. If absent, scan this table top-to-bottom and enter at the FIRST matching condition against current on-disk state. Persist `currentPhase` and `activeFeatureId` before every phase invocation.
+> **Re-entry rule:** On crash/resume, first honor a valid persisted `BOOTSTRAP-CONFIG.json.currentPhase` other than `HALTED`. If absent or invalid, scan this table top-to-bottom and enter at the FIRST matching condition against current on-disk state. Before re-entering `PHASE_C`, check the active feature. If terminal, finish any pending C6 updates for its saved verdict and go to `PHASE_D`. Otherwise, apply the Phase C gate and return to `PHASE_B` if it fails. Persist `currentPhase` and `activeFeatureId` before every phase invocation.
+
+When a PBB decision changes, revisit affected feature mappings and relative
+ranks before selecting work. Recheck affected planning artifacts before
+using their tasks for implementation. Group newly plannable outcomes using
+the Bootstrap row rules and keep existing feature IDs. If only clarifications
+remain, report their PBI and question IDs.
 
 | Current State | Condition | Next State | Actions |
 |---|---|---|---|
 | `BOOTSTRAP` | Scope confirmed, files initialized, refinement disabled or complete | `PHASE_A` | Select next `NOT_STARTED` feature; persist `activeFeatureId` |
 | `PHASE_A` | Any dependency `Status = BLOCKED` | `CASCADE_BLOCKED` | Set feature `BLOCKED`; log `DECISIONS.md`; skip to next |
-| `PHASE_A` | All `004-*-test-scenarios.md` present | `PHASE_B` | Append tasks to `DEVELOPMENT-STATE.md` |
-| `PHASE_B` | Pending tasks selected, `TDD-OUTPUT.json` absent | `PHASE_B (running)` | Invoke `tdd-orchestrator` once for all pending feature tasks; set them `IMPLEMENTATION / IN_PROGRESS` |
-| `PHASE_B (running)` | Valid `TDD-OUTPUT.json` generated | `PHASE_C` | Mark all pending feature tasks `COMPLETED`; carry `developerHandoff` into review context |
-| `PHASE_C` | Feature's Score A ≥ TL threshold AND Score B ≥ Adv threshold AND no HIGH/CRITICAL vulnerability AND not crashing | `PHASE_D` | Mark feature `COMPLETED` in `BACKLOG.md`; update scores |
-| `PHASE_C` | Any of the feature's scores below threshold OR HIGH/CRITICAL vuln AND `Reworks < ${maxReworks}` | `PHASE_B (RETRY)` | Increment `Reworks`; write `REWORK-LOG.md`; reset tasks `NOT_STARTED` |
-| `PHASE_C` | Gate fails, `Reworks ≥ ${maxReworks}`, and crash OR unresolved HIGH/CRITICAL vulnerability | `PHASE_D` | Mark feature `BLOCKED` in `BACKLOG.md` |
-| `PHASE_C` | Gate fails, `Reworks ≥ ${maxReworks}`, no crash, and no HIGH/CRITICAL vulnerability | `PHASE_D` | Mark feature `FAILED` in `BACKLOG.md` |
+| `PHASE_A` | Specs verified and tasks recorded per A3–A4 | `PHASE_B` | Preserve existing task statuses |
+| `PHASE_B` | No reusable handoff per B1 | `PHASE_B (running)` | Select tasks per B1 and invoke `tdd-orchestrator` |
+| `PHASE_B` or `PHASE_B (running)` | Reusable or fresh handoff passes B3 | `PHASE_C` | Complete task updates per B3 and pass `developerHandoff` to reviewers |
+| `PHASE_C` | C6 verdict is `PASS` | `PHASE_D` | Mark feature `COMPLETED` in `BACKLOG.md`; update scores |
+| `PHASE_C` | C6 verdict is `RETRY` | `PHASE_B (RETRY)` | Increment `Reworks`; write `REWORK-LOG.md`; reset tasks `NOT_STARTED` |
+| `PHASE_C` | C6 verdict is `BLOCK` | `PHASE_D` | Mark feature `BLOCKED` in `BACKLOG.md` |
+| `PHASE_C` | C6 verdict is `FAIL` | `PHASE_D` | Mark feature `FAILED` in `BACKLOG.md` |
 | `PHASE_D` | Executable features remain | `PHASE_A` | Increment `${completedCycles}`; select and persist next feature without running memory |
 | `PHASE_D` | No executable features remain | `PHASE_E` | Increment `${completedCycles}`; clear `activeFeatureId`; persist memory once for completed scope |
 | `PHASE_E` | Memory persisted or explicitly skipped | `DEPLOY` | Delegate deployment when authorized; otherwise record skip |
@@ -143,18 +173,29 @@ DECISIONS.md → "Started planning for {ID}."
 
 **A2. Delegate** → `harness-kit:scope-refinement` via `software-architect` (Autonomous Mode):
 
+For a feature mapped to a `PBB-Contract: 2` source, recover its PBI IDs and
+source from `DECISIONS.md`, including on resume. Build the feature scope using
+[Reading a feature](../pbb-design/references/output-contract.md#reading-a-feature).
+Include the selected records, supporting evidence, and material decisions
+with their status and impact. Identify any ambiguous mapping or missing
+reference by ID in `DECISIONS.md` and resolve it before deriving affected
+tasks. Carry unresolved behavior as a clarification with its PBI and
+question ID. Plan independent, supported outcomes in the feature. If no
+supported outcome remains, keep it in planning and record the decision
+needed. For other features, use the existing feature scope.
+
 ```
 inputs:
-  ${scope}        = feature Title + Description from BACKLOG.md
+  ${scope}        = selected PBB scope when mapped, otherwise feature Title + Description from BACKLOG.md
   ${projectPaths} = paths from BOOTSTRAP
   ${domain}       = Domain column value for this feature
   ${rules}        = "No additional rules provided"  // unless constraints exist
 ```
 
-**A3. Verify:** Wait for all `docs/specs/{domain}/004-*-test-scenarios.md` files to exist.
+**A3. Verify:** Require a non-empty `docs/specs/{domain}/004-*-test-scenarios.md` and a corresponding `003-*-tactical-design.md` for each project in `${projectPaths}` before proceeding to A4.
 
 **A4. Task breakdown:**  
-For each `docs/specs/{domain}/003-*-tactical-design.md` file (one per project in `${projectPaths}`) → locate `## Section 6 — Ordered Development Tasks` → parse the JSON array in the fenced code block immediately following → append one row per task to `DEVELOPMENT-STATE.md`:
+In each expected `003-*-tactical-design.md`, parse the fenced JSON array immediately after `## Section 6 — Ordered Development Tasks`. Require at least one task per file and a non-empty `id` and `title` for every task. After validating all files, add only rows missing from `DEVELOPMENT-STATE.md` by `Feature ID + Project + Task ID`. Preserve existing rows and statuses.
 
 ```
 Feature ID | Task ID | Project | Description | Domain | Current Phase: - | Status: NOT_STARTED
@@ -164,7 +205,7 @@ Feature ID | Task ID | Project | Description | Domain | Current Phase: - | Statu
 - `Description` = `title` field from JSON
 - `Project` = root folder name of the source project (e.g., `order-service`, `checkout-ui`)
 
-**Parsing rule:** extract JSON with the defensive protocol in §3. On parse failure → log error in `DECISIONS.md` and halt Phase A for that feature.
+If any required spec is missing, empty, or invalid, log the evidence in `DECISIONS.md` and keep the feature in Phase A.
 
 </phase>
 
@@ -174,11 +215,13 @@ Feature ID | Task ID | Project | Description | Domain | Current Phase: - | Statu
 
 ### Phase B — Delegation of Implementation
 
-**B1. Select all pending feature tasks and log state:**
+**B1. Select feature tasks and log state:**
+
+If the feature has no task rows, return to Phase A to recover them. On re-entry, if each task is `IN_PROGRESS` or `COMPLETED` and the saved handoff satisfies B3, apply B3 and skip dispatch. Otherwise require a fresh handoff. Select all pending tasks, including those left `IN_PROGRESS`. If all are already `COMPLETED`, select them all for re-verification.
 
 ```
-DEVELOPMENT-STATE.md[all pending feature tasks].Current Phase → IMPLEMENTATION
-DEVELOPMENT-STATE.md[all pending feature tasks].Status        → IN_PROGRESS
+DEVELOPMENT-STATE.md[selected feature tasks].Current Phase → IMPLEMENTATION
+DEVELOPMENT-STATE.md[selected feature tasks].Status        → IN_PROGRESS
 ```
 
 **B2. Delegate** → `harness-kit:tdd-orchestrator` via appropriate developer agent (Autonomous Mode):
@@ -188,13 +231,16 @@ inputs:
   ${featureId}    = feature ID (e.g., "F001")
   ${domain}       = Domain column value
   ${projectPaths} = paths from BOOTSTRAP
-  ${tasks}        = all pending task IDs and descriptions from DEVELOPMENT-STATE.md
+  ${tasks}        = selected task IDs and descriptions from DEVELOPMENT-STATE.md
+  reworksCount    = current feature rework count
   impl_spec       = docs/specs/{domain}/003-*-tactical-design.md
   test_spec       = docs/specs/{domain}/004-*-test-scenarios.md
   // IF RETRY: also pass docs/specs/{domain}/REWORK-LOG.md
 ```
 
-**B3. Verify:** Wait for `docs/specs/{domain}/TDD-OUTPUT.json`. Require matching `featureId`, `status = "SUCCESS"`, zero failed tests, and a `developerHandoff` of at most 500 characters before marking all pending feature tasks `COMPLETED`. Missing, corrupt, mismatched, or failed output must not advance to Phase C; log the evidence and keep affected tasks non-complete. Pass `developerHandoff` to both Phase C reviewers as navigation context; reviewers must independently verify it.
+Supply this caller's report contract in the delegation. Write `docs/specs/{domain}/TDD-OUTPUT.json` with `featureId`, actual `metrics` (`totalTests`, `passed`, `failed`, `coverage`), project-relative `modifiedFiles`, the current `reworksCount` and a factual `developerHandoff` of at most 500 characters. When the guidance lookup was observed, include the optional [`orientation_use` array](../project-dreaming/references/CONTRACTS.md#tdd-use). For incomplete work with zero failing tests, write the report only to record an applicable `needs_refinement` decision. Otherwise record the blocker and affected tasks in the session.
+
+**B3. Verify:** Wait for `docs/specs/{domain}/TDD-OUTPUT.json`. Before marking pending tasks `COMPLETED`, require a matching `featureId` and `reworksCount`, a non-negative integer `metrics.totalTests` equal to `metrics.passed`, zero failed tests, no `needs_refinement` decisions, and a `developerHandoff` of at most 500 characters. Earlier reports that explicitly record incomplete execution still prevent task completion. Missing, corrupt, mismatched, or incomplete output keeps affected tasks incomplete and prevents advancing to Phase C. Pass the factual `developerHandoff` to both Phase C reviewers as navigation context for independent verification. Before removing transient output, preserve the project, feature, tasks, attempt and session identifiers and available test, event, decision and result locators for learning review. Record unavailable or ambiguous project ownership.
 
 </phase>
 
@@ -204,7 +250,7 @@ inputs:
 
 ### Phase C — Validation & Decision Gate
 
-> **GATE:** Do NOT begin Phase C until **ALL tasks** for the feature in `DEVELOPMENT-STATE.md` have `Status = COMPLETED`. If any task is `IN_PROGRESS` or `NOT_STARTED` → remain in Phase B.
+> **GATE:** Begin Phase C only when the active feature has tasks in `DEVELOPMENT-STATE.md`, every task is `COMPLETED`, and `TDD-OUTPUT.json` satisfies B3. If any check fails, return to Phase B and apply B1.
 
 **C1. Load thresholds and criteria** (on entry or re-entry):
 
@@ -238,6 +284,8 @@ Read `docs/specs/${domain}/TL.json` (Score A) and `docs/specs/${domain}/QA.json`
 
 **C6. Verdict Gate & DECISIONS.md update:**
 
+Evaluate the gates below in order and apply the first match. Treat `isCrashing` as true if either reviewer reports it.
+
 <gate id="PASS">
 
 ```
@@ -248,25 +296,27 @@ IF feature's Score A >= ${scoreThresholdTL} AND Score B >= ${scoreThresholdAdv}
 1. `BACKLOG.md[feature]` (the active feature in backlog) → `Status: COMPLETED`, `Score (TL): A`, `Score (Adv): B`
 2. All feature tasks in `DEVELOPMENT-STATE.md` → `Current Phase: -`, `Status: COMPLETED`
 3. `DECISIONS.md` → `"Feature {ID} ACCEPTED — TL: {A}, Adv: {B}."`
-4. Delete stale `TDD-OUTPUT.json` after review processing
-5. → Phase D
+4. Preserve the accepted episode, linked attempts and project-scoped evidence locators for Phase E.
+5. Delete stale `TDD-OUTPUT.json` after review processing
+6. → Phase D
 
 </gate>
 
 <gate id="RETRY">
 
 ```
-IF (feature's Score A < ${scoreThresholdTL} OR Score B < ${scoreThresholdAdv} OR HIGH/CRITICAL vuln)
-   AND Reworks < ${maxReworks}:
+IF PASS did not match AND Reworks < ${maxReworks}:
 ```
 
 1. `BACKLOG.md[feature].Reworks++` (for the active feature in backlog)
 2. Append to `docs/specs/{domain}/REWORK-LOG.md`:
    - `openPoints` from `the-grumpy-tech-lead`
    - `edgeCasesMissed` from `adversarial-qa`
+   - `vulnerabilities` from `adversarial-qa`, with severity and description
+   - Any reported crash and its evidence
 3. `DECISIONS.md` → `"Feature {ID} RETRY #{n} — TL: {A}, Adv: {B}. Reason: {top finding}."`
 4. **ATOMIC WRITE:** All feature tasks → `Current Phase: -`, `Status: NOT_STARTED`
-5. Delete stale `TDD-OUTPUT.json`
+5. Preserve the attempt's project-scoped task, session, test and event locators and reviewer findings for the eventual terminal review; then delete stale `TDD-OUTPUT.json`.
 6. → Phase B
 
 </gate>
@@ -274,9 +324,8 @@ IF (feature's Score A < ${scoreThresholdTL} OR Score B < ${scoreThresholdAdv} OR
 <gate id="BLOCK">
 
 ```
-IF (feature's Score A < ${scoreThresholdTL} OR Score B < ${scoreThresholdAdv} OR HIGH/CRITICAL vuln)
-   AND Reworks >= ${maxReworks}
-   AND (failure causes application crash OR a HIGH/CRITICAL vulnerability remains unresolved):
+IF PASS did not match AND Reworks >= ${maxReworks}
+   AND (isCrashing == true OR a HIGH/CRITICAL vulnerability remains unresolved):
 ```
 
 1. `BACKLOG.md[feature]` (the active feature in backlog) → `Status: BLOCKED`
@@ -290,9 +339,7 @@ IF (feature's Score A < ${scoreThresholdTL} OR Score B < ${scoreThresholdAdv} OR
 <gate id="FAIL">
 
 ```
-IF (feature's Score A < ${scoreThresholdTL} OR Score B < ${scoreThresholdAdv} OR HIGH/CRITICAL vuln)
-   AND Reworks >= ${maxReworks}
-   AND (failure does NOT cause a crash, has no HIGH/CRITICAL vulnerability, and development can continue):
+IF none of the preceding gates matched:
 ```
 
 1. `BACKLOG.md[feature]` (the active feature in backlog) → `Status: FAILED`
@@ -339,7 +386,7 @@ IF no executable features remain → clear `activeFeatureId`, then Phase E
 
 ### Phase E — Memory Persistence
 
-> **Trigger:** Once, after Phase D finds no executable features. SDK transition loops directly to Phase A between features.
+> **Trigger:** Once, after Phase D finds no executable features.
 
 **E1. State log:**
 
@@ -347,7 +394,11 @@ IF no executable features remain → clear `activeFeatureId`, then Phase E
 DECISIONS.md → "Phase E: persisting project memory across configured project paths."
 ```
 
-**E2. MANDATORY — Delegate `project-memory` skill to `software-architect` agent (Autonomous Mode, no exceptions, no skipping):**
+**E2. Review accepted deliveries with Project Dreaming:**
+
+Delegate `harness-kit:project-dreaming` once per owning project and feature, including first-pass deliveries and reviews without classified findings. Supply the terminal episode and related rework attempts in chronological order, filtered by project and feature, retaining the attempt of each signal. Supply preserved task, session, test and event locators as well as reviewer findings; `review_reason` and observed impact are optional prioritization context. Check for broken or cyclic links and ambiguous ownership; keep affected analysis pending rather than attributing evidence incorrectly. Request and verify the [analysis receipt](../project-dreaming/references/CONTRACTS.md#analysis-receipt) against records in the owning project. Persist the verified result; log an incomplete analysis and its required input for retry without changing the acceptance decision. The operator can request Dream Evaluator by project and ID, including for an existing hypothesis referred at release triage. If an already validated legacy publish or withdrawal handoff is present, stage it for phase E under the [handoff contract](../project-dreaming/references/CONTRACTS.md#project-memory-handoff).
+
+**E3. MANDATORY — Delegate `project-memory` skill to `software-architect` agent (Autonomous Mode, no exceptions, no skipping):**
 
 ```
 inputs:
@@ -355,10 +406,12 @@ inputs:
     - Feature IDs processed (COMPLETED, BLOCKED, FAILED, or RETRY'd)
     - For each COMPLETED feature: ${domain}, scope description (Title + Description from BACKLOG.md), and paths created/modified (from `docs/specs/{domain}/003-*-tactical-design.md` or `TDD-OUTPUT.json`)
     - Final scores (TL + Adv) per COMPLETED feature — internal record only, NOT to appear in `docs/feature/{domain}.md`
+    - Ready Project Dreaming handoffs for each owning project, when present. Apply and verify each through the RED orientation procedure, recording confirmed receipts and leaving conflicts pending.
     - Key decisions logged in DECISIONS.md this cycle
     - Current ${completedCycles} value
   instructions:
-    - REQUIRED (STRICT): All cross-references in generated docs MUST point ONLY to `./docs/adr/` or `./docs/feature/` folders. NO other folder paths are permitted. Validate every reference before finalizing.
+    - REQUIRED: Validate references against Project Memory's document contract. In each project's generated documents, REFERENCES links resolve only to managed Markdown under docs/adr/, docs/business/, or docs/feature/.
+    - REQUIRED: Apply Project Memory's business rules within the documentation scope. Create missing docs/business/intent.md and update relevant business documents when the cycle establishes a supported business decision.
     - REQUIRED: In each target project, document completed features under `docs/feature/*.md` (create if missing, update matching topic documents if present), following `./references/DOCUMENT-TEMPLATE.md` strictly; never prefix filenames with feature IDs
     - REQUIRED: `FOLDER STRUCTURE` section → reflect the module's current relevant structure, incorporating paths added or modified this cycle (do not drop paths documented in prior cycles)
     - REQUIRED: Keep all content direct and minimal — enough for a future LLM to orient itself in the codebase without re-reading source files
@@ -369,7 +422,7 @@ inputs:
     - PROHIBITED: Reading or modifying `docs/harness-history/`
 ```
 
-**E3. Transition:**
+**E4. Transition:**
 
 ```
 → DEPLOY. Delegate to `developer-devops` only when deployment is authorized by current repository/user rules. If Git staging, commit, or push is forbidden or deployment is skipped, record the skip and → HALTED without running those commands.

@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto'
+import { resolve } from 'node:path'
 import type {
   CandidateReportInfo,
   DiagnoseReportData,
@@ -7,10 +9,12 @@ import type {
   ISessionLedger,
   SessionSnapshot,
 } from './types'
-import { sanitizeSessionSnapshot } from './types'
+import { isDiagnoseSession, sanitizeSessionSnapshot } from './types'
 import type { SessionIdGenerator } from './SessionIdGenerator'
 import { CandidateReader } from './CandidateReader'
 import { HarnessSettings } from '../settings/HarnessSettings'
+import type { DreamingEpisodeStore } from '../file-state/DreamingEpisodeStore'
+import { dreamingFingerprint, validateDreamingReceipt } from '../file-state/DreamingAnalysis'
 
 export interface DiagnoseServiceOptions {
   ledger: ISessionLedger
@@ -19,6 +23,8 @@ export interface DiagnoseServiceOptions {
   settings?: HarnessSettings
   cliSettings?: DiagnoseSettings
   workingDir?: string
+  dreaming?: DreamingEpisodeStore
+  dreamingTarget?: { project: string; episodeId: string }
 }
 
 export interface BatchResult {
@@ -28,10 +34,22 @@ export interface BatchResult {
   traceIds?: string[]
   candidateCreated?: CandidateReportInfo | null
   report?: DiagnoseReportData
+  dreaming?: {
+    processed: number
+    pending: number
+    eligible?: number
+    created?: number
+    updated?: number
+    noHypothesis?: number
+    historicalUnknown?: number
+    pendingDetails?: { episodeId: string; project: string; reason: string }[]
+    decisions?: { episodeId: string; project: string; status: string; reason: string }[]
+  }
 }
 
 export interface CaptureContext {
   runner: string
+  sessionId?: string
   agent?: string
   model?: string
   effort?: string
@@ -45,6 +63,8 @@ export class DiagnoseService {
   private readonly settings: HarnessSettings
   private readonly cliSettings?: DiagnoseSettings
   private readonly workingDir: string
+  private readonly dreaming?: DreamingEpisodeStore
+  private readonly dreamingTarget?: { project: string; episodeId: string }
 
   constructor(options: DiagnoseServiceOptions) {
     this.ledger = options.ledger
@@ -53,6 +73,8 @@ export class DiagnoseService {
     this.settings = options.settings ?? HarnessSettings.load(options.workingDir)
     this.cliSettings = options.cliSettings
     this.workingDir = options.workingDir ?? process.cwd()
+    this.dreaming = options.dreaming
+    this.dreamingTarget = options.dreamingTarget
   }
 
   private resolveDiagnoseSettings(runnerType: string): DiagnoseSettings | undefined {
@@ -73,33 +95,126 @@ export class DiagnoseService {
     return undefined
   }
 
+  private async proposeCandidate(
+    session: DiagnoseSessionRecord,
+    completed: readonly DiagnoseSessionRecord[]
+  ): Promise<Pick<DiagnoseReportData, 'candidateCreated' | 'optimization'>> {
+    if (!this.agentAdapter.invokeMetaHarness) {
+      return { candidateCreated: null }
+    }
+    try {
+      const settings = this.resolveDiagnoseSettings(session.runner)
+      const skills = completed.flatMap(record => record.skill ? [record.skill] : [])
+      const existingCandidates = CandidateReader.listCandidateIds(this.workingDir)
+      const output = await this.agentAdapter.invokeMetaHarness(session, settings, skills, completed)
+      return CandidateReader.resolveProposal(output, this.workingDir, existingCandidates)
+    } catch (err) {
+      console.error('[DiagnoseService] Error invoking meta-harness proposal:', err)
+      return { candidateCreated: null, optimization: { status: 'failed', reason: 'The optimization runner failed. See the error above.' } }
+    }
+  }
+
+  private async processDreaming(completed: DiagnoseSessionRecord[]): Promise<BatchResult['dreaming']> {
+    if (!this.dreaming || !this.agentAdapter.invokeProjectDreaming) return undefined
+    const counts: NonNullable<BatchResult['dreaming']> = { processed: 0, pending: 0, eligible: 0, created: 0, updated: 0, noHypothesis: 0, historicalUnknown: 0 }
+    const pendingDetails: NonNullable<typeof counts.pendingDetails> = []
+    const decisions: NonNullable<typeof counts.decisions> = []
+    const episodes = this.dreaming.list().filter(episode => episode.closed)
+    for (const episode of episodes) {
+      for (const project of episode.projects) {
+        const target = this.dreamingTarget
+        if (target && (episode.id !== target.episodeId || (project.root !== target.project && project.root !== resolve(this.workingDir, target.project)))) continue
+        if (!target && episodes.some(item => item.previousAttemptId === episode.id && item.projects.some(owner => owner.root === project.root))) continue
+        counts.eligible!++
+        const chain = this.dreaming.learningChain(episode, project.root)
+        const fingerprint = dreamingFingerprint(chain.attempts)
+        if (!target && project.processed && !project.analysis) {
+          counts.historicalUnknown!++
+          decisions.push({ episodeId: episode.id, project: project.root, status: 'historical_unknown', reason: 'Historical outcome unknown: no receipt was saved.' })
+          continue
+        }
+        if (!target && project.analysis?.receipt.status !== 'incomplete' && project.analysis?.fingerprint === fingerprint) continue
+        const markPending = (reason: string): void => {
+          counts.pending++
+          pendingDetails.push({
+            episodeId: episode.id,
+            project: project.root,
+            reason: reason.replaceAll('\u001b', '').replace(/\s+/g, ' ').trim().slice(0, 500) || 'The runner returned no error details.',
+          })
+          const receipt = validateDreamingReceipt(JSON.stringify({ episode_id: episode.id, status: 'incomplete', reason }), project.root, episode.id, chain.attempts.map(item => item.id))
+          this.dreaming!.recordAnalysis(episode.id, project.root, fingerprint, receipt)
+        }
+        if (chain.error) { markPending(chain.error); continue }
+        const sessions = completed.filter(record => record.traceId && chain.attempts.some(item => item.sourceSessions.includes(record.sessionId))
+          && (record.featureId === undefined || record.featureId === episode.featureId)
+          && (record.domain === undefined || record.domain === episode.domain))
+        if (!sessions.length) {
+          markPending('No completed eligible session with a trace is linked to this episode.')
+          continue
+        }
+        try {
+          const output = await this.agentAdapter.invokeProjectDreaming(
+            episode, project, sessions, undefined, this.resolveDiagnoseSettings(sessions[0].runner), chain.attempts,
+          )
+          if (output.success === false) {
+            markPending(output.raw)
+            continue
+          }
+          const receipt = validateDreamingReceipt(output.raw, project.root, episode.id, chain.attempts.map(item => item.id))
+          if (receipt.status === 'incomplete') { markPending(receipt.reason ?? 'Invalid Dreaming receipt.'); continue }
+          this.dreaming.recordAnalysis(episode.id, project.root, fingerprint, receipt)
+          counts.processed++
+          if (receipt.status === 'no_hypothesis') counts.noHypothesis!++
+          decisions.push({ episodeId: episode.id, project: project.root, status: receipt.status, reason: receipt.reason ?? (receipt.hypotheses ?? []).map(item => `${item.id}: ${item.disposition}`).join(', ') })
+          for (const item of receipt.hypotheses ?? []) {
+            if (item.disposition === 'created') counts.created!++
+            if (item.disposition === 'updated') counts.updated!++
+          }
+        } catch (error) {
+          markPending(error instanceof Error ? error.message : String(error))
+        }
+      }
+    }
+    return { ...counts, ...(pendingDetails.length ? { pendingDetails } : {}), ...(decisions.length ? { decisions } : {}) }
+  }
+
   async processNextBatch(batchSize = 3): Promise<BatchResult> {
-    const pending = this.ledger.loadPending()
+    const pending = this.ledger.loadPending().filter(isDiagnoseSession)
     if (pending.length === 0) {
       return { processed: 0, remaining: 0, sessionIds: [], traceIds: [] }
     }
 
     const batch = pending.slice(0, batchSize)
-    const dateOffsets: Record<string, number> = {}
+    const reservedTraceIds = new Set(this.ledger.loadAll().map(record => record.traceId))
     const sessionIds: string[] = []
     const traceIds: string[] = []
-    const completedStatuses: Record<string, 'completed'> = {}
+    const completedStatuses: Record<string, 'completed'> = Object.create(null)
     let processed = 0
 
-    for (let i = 0; i < batch.length; i++) {
-      const session = batch[i]
-      const date = session.timestamp ? session.timestamp.slice(0, 10) : new Date().toISOString().slice(0, 10)
-      const offset = dateOffsets[date] ?? 0
-      dateOffsets[date] = offset + 1
-
-      const preComputedId = this.idGenerator.generate(date, offset)
+    for (const session of batch) {
+      const recordedDate = session.timestamp?.slice(0, 10)
+      const date = recordedDate && /^\d{4}-\d{2}-\d{2}$/.test(recordedDate)
+        ? recordedDate
+        : new Date().toISOString().slice(0, 10)
       const settings = this.resolveDiagnoseSettings(session.runner)
 
       try {
-        await this.agentAdapter.invoke(session, preComputedId, settings)
+        let traceId = session.traceId
+        if (!traceId) {
+          let offset = 0
+          do {
+            traceId = this.idGenerator.generate(date, offset++)
+          } while (reservedTraceIds.has(traceId))
+          reservedTraceIds.add(traceId)
+          this.ledger.append({ ...session, traceId })
+        }
+        const output = await this.agentAdapter.invoke(session, traceId, settings, [...traceIds])
+        if (output.success === false) {
+          throw new Error(`Runner failed to record trace ${traceId}`)
+        }
         completedStatuses[session.sessionId] = 'completed'
         sessionIds.push(session.sessionId)
-        traceIds.push(preComputedId)
+        traceIds.push(traceId)
         processed++
       } catch (err) {
         // Leave session as pending on failure so it can retry next time
@@ -117,7 +232,7 @@ export class DiagnoseService {
       }
     }
 
-    const remaining = this.ledger.loadPending().length
+    const remaining = this.ledger.loadPending().filter(isDiagnoseSession).length
     return { processed, remaining, sessionIds, traceIds }
   }
 
@@ -127,16 +242,11 @@ export class DiagnoseService {
   ): Promise<BatchResult> {
     let totalProcessed = 0
     let lastRemaining = 0
-    let lastProcessedSession: DiagnoseSessionRecord | undefined
+    let lastProcessedSessionId: string | undefined
     const allSessionIds: string[] = []
     const allTraceIds: string[] = []
 
     while (true) {
-      const pending = this.ledger.loadPending()
-      if (pending.length > 0) {
-        lastProcessedSession = pending[0]
-      }
-
       const result = await this.processNextBatch(batchSize)
       if (result.processed === 0) {
         lastRemaining = result.remaining
@@ -145,6 +255,7 @@ export class DiagnoseService {
 
       totalProcessed += result.processed
       lastRemaining = result.remaining
+      lastProcessedSessionId = result.sessionIds?.[0]
       if (result.sessionIds) allSessionIds.push(...result.sessionIds)
       if (result.traceIds) allTraceIds.push(...result.traceIds)
 
@@ -160,27 +271,19 @@ export class DiagnoseService {
       }
     }
 
-    let candidateCreated: CandidateReportInfo | null = null
-
-    if (totalProcessed > 0 && lastProcessedSession && this.agentAdapter.invokeMetaHarness) {
-      try {
-        const settings = this.resolveDiagnoseSettings(lastProcessedSession.runner)
-        const metaOutput = await this.agentAdapter.invokeMetaHarness(lastProcessedSession, settings)
-        candidateCreated = CandidateReader.resolveCandidate(metaOutput, this.workingDir)
-      } catch (err) {
-        console.error('[DiagnoseService] Error invoking meta-harness proposal:', err)
-        candidateCreated = CandidateReader.resolveCandidate(undefined, this.workingDir)
-      }
-    } else if (totalProcessed > 0) {
-      candidateCreated = CandidateReader.resolveCandidate(undefined, this.workingDir)
-    }
+    const completed = this.ledger.loadAll().filter(session => session.status === 'completed' && isDiagnoseSession(session))
+    const dreaming = await this.processDreaming(completed)
+    const proposalSession = lastProcessedSessionId
+      ? completed.find(session => session.sessionId === lastProcessedSessionId)
+      : lastRemaining === 0 ? completed.at(-1) : undefined
+    const proposal = proposalSession ? await this.proposeCandidate(proposalSession, completed) : { candidateCreated: null }
 
     const report: DiagnoseReportData = {
       processedSessions: totalProcessed,
       remainingSessions: lastRemaining,
       sessionIds: allSessionIds,
       traceIds: allTraceIds,
-      candidateCreated,
+      ...proposal,
       agent: this.cliSettings?.agent,
       model: this.cliSettings?.model,
       effort: this.cliSettings?.effort,
@@ -191,8 +294,9 @@ export class DiagnoseService {
       remaining: lastRemaining,
       sessionIds: allSessionIds,
       traceIds: allTraceIds,
-      candidateCreated,
+      candidateCreated: proposal.candidateCreated,
       report,
+      ...(dreaming ? { dreaming } : {}),
     }
   }
 
@@ -232,8 +336,7 @@ export class DiagnoseService {
 
     const snapshot: SessionSnapshot = sanitizeSessionSnapshot(rawSnapshot)
     const timestamp = new Date().toISOString()
-    const date = timestamp.slice(0, 10)
-    const sessionId = this.idGenerator.generate(date)
+    const sessionId = context.sessionId ?? `capture-${randomUUID()}`
 
     const record: DiagnoseSessionRecord = {
       sessionId,
@@ -252,34 +355,23 @@ export class DiagnoseService {
     orchestrator: any,
     context: CaptureContext
   ): Promise<BatchResult> {
-    const record = await this.captureSession(orchestrator, context)
+    await this.captureSession(orchestrator, context)
     const batchResult = await this.processNextBatch(1)
-    let candidateCreated: CandidateReportInfo | null = null
-
-    if (this.agentAdapter.invokeMetaHarness) {
-      try {
-        const settings = this.resolveDiagnoseSettings(record.runner)
-        const metaOutput = await this.agentAdapter.invokeMetaHarness(record, settings)
-        candidateCreated = CandidateReader.resolveCandidate(metaOutput, this.workingDir)
-      } catch (err) {
-        console.error('[DiagnoseService] Error invoking meta-harness proposal:', err)
-        candidateCreated = CandidateReader.resolveCandidate(undefined, this.workingDir)
-      }
-    } else {
-      candidateCreated = CandidateReader.resolveCandidate(undefined, this.workingDir)
-    }
+    const completed = this.ledger.loadAll().filter(session => session.status === 'completed' && isDiagnoseSession(session))
+    const processed = completed.find(session => session.sessionId === batchResult.sessionIds?.[0])
+    const proposal = processed ? await this.proposeCandidate(processed, completed) : { candidateCreated: null }
 
     const report: DiagnoseReportData = {
       processedSessions: batchResult.processed,
       remainingSessions: batchResult.remaining,
-      sessionIds: batchResult.sessionIds ?? [record.sessionId],
+      sessionIds: batchResult.sessionIds ?? [],
       traceIds: batchResult.traceIds,
-      candidateCreated,
+      ...proposal,
     }
 
     return {
       ...batchResult,
-      candidateCreated,
+      candidateCreated: proposal.candidateCreated,
       report,
     }
   }

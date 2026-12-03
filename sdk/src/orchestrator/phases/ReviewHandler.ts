@@ -1,28 +1,26 @@
-import { existsSync, rmSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { Phase } from '../types'
-import { AbstractPhaseHandler, Reviewontext } from './AbstractPhaseHandler'
 import { ContextAssembler } from '../../context-assembler/ContextAssembler'
-import { JsonExtractionProtocol } from '../../json-extraction/JsonExtractionProtocol'
-import { isExtractionResult } from '../../json-extraction/types'
-import { ValidationGate } from '../../validation-gate/ValidationGate'
-import {
-  EVALUATION_PRINCIPLE_TL,
-  EVALUATION_PRINCIPLE_QA,
-  buildReworkSection,
-  inlineOrReference,
-  buildDocsOrientationSection
-} from '../utils/PromptHelpers'
-import { clearFeatureDeveloperSessions } from '../utils/SessionHelpers'
-import { getPlanningSource, getSpecsDir } from '../utils/PhaseFileUtils'
-import type { ReviewPayload } from '../../context-assembler/types'
+import type { DreamingEpisode } from '../../file-state/DreamingEpisodeStore'
 import type { BootstrapConfig, Feature, FeatureStatus } from '../../file-state/types'
-import type { ValidationScores } from '../../validation-gate/types'
+import type { ReviewPayload } from '../../context-assembler/types'
+import { ValidationGate } from '../../validation-gate/ValidationGate'
+import { Verdict, type ValidationScores } from '../../validation-gate/types'
 import { PhaseDecisionLogger } from '../services/PhaseDecisionLogger'
+import { ReviewFailureService } from '../services/ReviewFailureService'
+import { ReviewPromptService } from '../services/ReviewPromptService'
+import { ReviewReportService } from '../services/ReviewReportService'
+import { TddOutputService } from '../services/TddOutputService'
+import { Phase } from '../types'
+import { getPlanningSource, getProductDir } from '../utils/PhaseFileUtils'
+import { clearFeatureDeveloperSessions } from '../utils/SessionHelpers'
+import { AbstractPhaseHandler, type Reviewontext } from './AbstractPhaseHandler'
 
-type ValidationResult = ReturnType<typeof ValidationGate.evaluate>;
+type ValidationResult = ReturnType<typeof ValidationGate.evaluate>
 
 export class ReviewHandler extends AbstractPhaseHandler {
+  private readonly prompts = new ReviewPromptService()
+  private readonly reports = new ReviewReportService()
+
   async handle(phase: Phase, context: Reviewontext): Promise<Phase | null> {
     if (phase !== Phase.REVIEW) {
       return super.handle(phase, context)
@@ -34,9 +32,29 @@ export class ReviewHandler extends AbstractPhaseHandler {
       throw new Error(`Illegal state: phase ${phase} requires an active feature but none is set`)
     }
 
-    // --skip-validation: bypass all agent calls and jump straight to Phase D
+    const config = context.fsm.loadBootstrapConfig()
+    const reviewFailures = new ReviewFailureService(context, config, activeFeature.id)
+
+    const tddOutput = new TddOutputService(context.workingDir, activeFeature)
+    const payload = ContextAssembler.buildReviewPayload(
+      activeFeature,
+      context.workingDir,
+      context.config.projectPaths,
+      config.steeringRules
+    )
+    const handoffNotice = payload.tddSummary ? undefined : tddOutput.unavailableNotice()
+    if (handoffNotice) {
+      context.fsm.appendDecision({ featureId: activeFeature.id, decision: 'Review: development handoff unavailable', rationale: handoffNotice })
+    }
+
     if (context.config.skipValidation) {
+      if (reviewFailures.preservePolicyBlock()) {
+        this.recordReview(context, activeFeature, tddOutput, 'INTERRUPTED')
+        tddOutput.clear(context)
+        return Phase.TRANSITION
+      }
       process.stdout.write(`[phase_review] --skip-validation active — skipping review for feature ${activeFeature.id}\n`)
+      this.recordReview(context, activeFeature, tddOutput, 'SKIPPED')
       clearFeatureDeveloperSessions(context)
       context.fsm.updateFeatureStatus(activeFeature.id, 'COMPLETED')
       context.fsm.updateAllFeatureTasks(activeFeature.id, '-', 'COMPLETED')
@@ -44,6 +62,7 @@ export class ReviewHandler extends AbstractPhaseHandler {
         featureId: activeFeature.id,
         decision: `REVIEW skipped by execution policy for feature ${activeFeature.id}.`,
       })
+      tddOutput.clear(context)
       return Phase.TRANSITION
     }
 
@@ -52,19 +71,25 @@ export class ReviewHandler extends AbstractPhaseHandler {
       context.config.scope = planningSource.content
     }
 
-    this.cleanTemporaryFiles(context, activeFeature.domain)
+    this.reports.cleanReviewReports(context.workingDir, activeFeature.domain)
 
-    const config = context.fsm.loadBootstrapConfig()
-    const payload = ContextAssembler.buildReviewPayload(
-      activeFeature,
-      context.workingDir,
-      context.config.projectPaths,
-      config.steeringRules
-    )
+    const results = await this.executeAgents(context, payload, config, handoffNotice)
+    this.reports.saveDebugCopies(context.workingDir, activeFeature.domain)
+    let outputs: ReturnType<ReviewFailureService['resolveOutputs']>
+    try {
+      outputs = reviewFailures.resolveOutputs(results)
+    } catch (error) {
+      this.recordReview(context, activeFeature, tddOutput, 'INTERRUPTED')
+      throw error
+    }
+    if (!outputs) {
+      this.recordReview(context, activeFeature, tddOutput, 'INTERRUPTED')
+      tddOutput.clear(context)
+      return Phase.TRANSITION
+    }
 
-    const [tlOutput, advOutput] = await this.executeAgents(context, payload, config)
-
-    const scores = this.extractScores(context, activeFeature.domain, tlOutput, advOutput)
+    const [techLead, adversarial] = outputs
+    const { scores, evidence, hasReviewerResults } = this.reports.readReviewReports(context.workingDir, activeFeature.domain, techLead, adversarial)
 
     const result = ValidationGate.evaluate(
       scores,
@@ -72,20 +97,24 @@ export class ReviewHandler extends AbstractPhaseHandler {
       config
     )
 
-    return this.processDecision(context, activeFeature, phase, result, scores)
+    const sessions = [techLead.session?.id, adversarial.session?.id].filter((id): id is string => !!id)
+    this.recordReview(context, activeFeature, tddOutput, hasReviewerResults ? result.verdict : 'INTERRUPTED', sessions, hasReviewerResults ? evidence : [])
+    const nextPhase = this.processDecision(context, activeFeature, tddOutput, result, scores)
+    if (result.verdict === 'PASS') reviewFailures.clearPolicyBlock()
+    return nextPhase
   }
 
-  private cleanTemporaryFiles(context: Reviewontext, domain: string): void {
-    const specsDir = getSpecsDir(context.workingDir, domain)
-    for (const file of ['TL.json', 'QA.json']) {
-      const p = join(specsDir, file)
-      if (existsSync(p)) rmSync(p, { force: true })
-    }
+  private recordReview(
+    context: Reviewontext, feature: Feature, tddOutput: TddOutputService, verdict: NonNullable<DreamingEpisode['review']>,
+    sessions?: string[], evidence?: unknown[],
+  ): void {
+    if (!context.dreaming) return
+    const output = tddOutput.readForAttempt()
+    if (output) context.dreaming.recordReview(feature, output, verdict, sessions, evidence)
   }
 
-  private async executeAgents(context: Reviewontext, payload: ReviewPayload, config: BootstrapConfig) {
-    const tlPrompt = this.buildTechLeadPrompt(payload, context, config)
-    const advPrompt = this.buildAdversarialQAPrompt(payload, context, config)
+  private async executeAgents(context: Reviewontext, payload: ReviewPayload, config: BootstrapConfig, handoffNotice?: string) {
+    const prompts = this.prompts.buildReviewPrompts(payload, context, config, handoffNotice)
 
     const tlAgent = 'harness-kit:harness-tech-lead'
     const advAgent = 'harness-kit:harness-qa'
@@ -97,7 +126,8 @@ export class ReviewHandler extends AbstractPhaseHandler {
       skill: 'harness-kit:the-grumpy-tech-lead',
       agent: tlAgent,
       mode: 'autonomous',
-      prompt: tlPrompt,
+      prompt: prompts.techLead,
+      payload: { featureId: payload.featureId, domain: payload.domain },
       phaseKey: 'review_tl',
       domain: payload.domain,
       ...(tlSession ? { session: tlSession } : {}),
@@ -117,7 +147,8 @@ export class ReviewHandler extends AbstractPhaseHandler {
       skill: 'harness-kit:adversarial-qa',
       agent: advAgent,
       mode: 'autonomous',
-      prompt: advPrompt,
+      prompt: prompts.adversarial,
+      payload: { featureId: payload.featureId, domain: payload.domain },
       phaseKey: 'review_adv',
       domain: payload.domain,
       ...(advSession ? { session: advSession } : {}),
@@ -133,50 +164,7 @@ export class ReviewHandler extends AbstractPhaseHandler {
       return output
     })
 
-    return Promise.all([tlPromise, advPromise])
-  }
-
-  private extractScores(context: Reviewontext, domain: string, tlOutput: any, advOutput: any) {
-    const specsDir = getSpecsDir(context.workingDir, domain)
-    const tlData = this.parseAgentOutput(join(specsDir, 'TL.json'), tlOutput, 'review_tl')
-    const advData = this.parseAgentOutput(join(specsDir, 'QA.json'), advOutput, 'review_adv')
-
-    return {
-      scoreTL: typeof tlData['score'] === 'number' ? tlData['score'] : (typeof tlData['scoreTL'] === 'number' ? tlData['scoreTL'] : 0),
-      scoreAdv: typeof advData['score'] === 'number' ? advData['score'] : (typeof advData['scoreAdv'] === 'number' ? advData['scoreAdv'] : 0),
-      hasHighCriticalVuln: advData['hasHighCriticalVuln'] === true,
-      isCrashing: advData['isCrashing'] === true || tlData['isCrashing'] === true,
-      // TheGrumpyTechLead
-      openPoints: Array.isArray(tlData['openPoints']) ? tlData['openPoints'] : [],
-      architectureTip: typeof tlData['architectureTip'] === 'string' ? tlData['architectureTip'] : undefined,
-      // AdversarialQA
-      edgeCasesMissed: Array.isArray(advData['edgeCasesMissed']) ? advData['edgeCasesMissed'] : [],
-      vulnerabilities: Array.isArray(advData['vulnerabilities']) ? advData['vulnerabilities'] : []
-    }
-  }
-
-  private parseAgentOutput(filePath: string, agentOutput: any, logPrefix: string): Record<string, unknown> {
-    let extraction: any
-    if (existsSync(filePath)) {
-      try {
-        const content = readFileSync(filePath, 'utf8')
-        extraction = { data: JSON.parse(content) }
-      } catch (err: any) {
-        process.stderr.write(`[${logPrefix}] Failed to parse JSON file: ${err.message}\n`)
-      }
-    }
-
-    if (!extraction) {
-      extraction = agentOutput.artefacts && Object.keys(agentOutput.artefacts).length > 0
-        ? { data: agentOutput.artefacts }
-        : JsonExtractionProtocol.extract(agentOutput.raw)
-    }
-
-    if (isExtractionResult(extraction)) {
-      return extraction.data as Record<string, unknown>
-    }
-    process.stderr.write(`[${logPrefix}] JSON extraction failed.\nRaw output (first 500 chars): ${agentOutput.raw?.slice(0, 500)}\n`)
-    return {}
+    return Promise.allSettled([tlPromise, advPromise] as const)
   }
 
   /**
@@ -186,7 +174,7 @@ export class ReviewHandler extends AbstractPhaseHandler {
   private processDecision(
     context: Reviewontext,
     activeFeature: Feature,
-    phase: Phase,
+    tddOutput: TddOutputService,
     result: ValidationResult,
     scores: ValidationScores
   ): Phase {
@@ -200,12 +188,12 @@ export class ReviewHandler extends AbstractPhaseHandler {
       result.reason
     )
 
-    const tddOutputPath = join(context.workingDir, 'docs', 'specs', activeFeature.domain, 'TDD-OUTPUT.json')
-    if (existsSync(tddOutputPath)) rmSync(tddOutputPath, { force: true })
-
-    // If verification needs rework, transition back to retry handler
-    if (result.verdict === 'RETRY') {
-      return this.handleRetry(context, activeFeature, scores)
+    if (result.verdict === Verdict.RETRY) {
+      context.fsm.incrementReworks(activeFeature.id)
+      context.fsm.writeReworkLog(activeFeature.domain, this.reports.buildReworkContent(scores))
+      context.fsm.updateAllFeatureTasks(activeFeature.id, '-', 'NOT_STARTED')
+      tddOutput.clear(context)
+      return Phase.DEVELOPMENT
     }
 
     // Map validation gate verdicts to corresponding bootstrap statuses
@@ -216,261 +204,14 @@ export class ReviewHandler extends AbstractPhaseHandler {
     }
 
     activeFeature.status = statusMap[result.verdict] || activeFeature.status
-    context.fsm.updateFeatureStatus(activeFeature.id, activeFeature.status, { tl: scores.scoreTL, adv: scores.scoreAdv })
     context.fsm.updateAllFeatureTasks(activeFeature.id, '-', activeFeature.status)
+    context.fsm.updateFeatureStatus(activeFeature.id, activeFeature.status, { tl: scores.scoreTL, adv: scores.scoreAdv })
+    tddOutput.clear(context)
 
     // Clear developer session upon exiting the dev/review cycle for this feature
     clearFeatureDeveloperSessions(context)
 
     // Proceed to TRANSITION
     return Phase.TRANSITION
-  }
-
-  private handleRetry(context: Reviewontext, activeFeature: Feature, scores: ValidationScores): Phase {
-    context.fsm.incrementReworks(activeFeature.id)
-    context.fsm.writeReworkLog(activeFeature.domain, this.buildReworkContent(scores))
-    context.fsm.updateAllFeatureTasks(activeFeature.id, '-', 'NOT_STARTED')
-    return Phase.DEVELOPMENT
-  }
-
-  private buildReworkContent(scores: ValidationScores): string {
-    const sections: string[] = []
-
-    if (scores.openPoints?.length) {
-      sections.push(`### Action Items (Tech Lead)\n\n${scores.openPoints.map(p => `- [ ] FIX: ${p}`).join('\n')}`)
-    }
-    if (scores.architectureTip) {
-      sections.push(`### Architecture Tip\n\n${scores.architectureTip}`)
-    }
-    if (scores.vulnerabilities?.length) {
-      const list = scores.vulnerabilities.map(v => `- [ ] FIX: [${v.severity ?? 'UNKNOWN'}] ${v.description ?? 'Unspecified'}`).join('\n')
-      sections.push(`### Vulnerabilities\n\n${list}`)
-    }
-    if (scores.edgeCasesMissed?.length) {
-      sections.push(`### Edge Cases Missed\n\n${scores.edgeCasesMissed.map(e => `- [ ] FIX: ${e}`).join('\n')}`)
-    }
-
-    return sections.length > 0 ? sections.join('\n\n') : `Score TL: ${scores.scoreTL}, Score Adv: ${scores.scoreAdv}`
-  }
-
-  private buildTechLeadPrompt(payload: ReviewPayload, context: Reviewontext, config: BootstrapConfig): string {
-    const workingDir = context.workingDir
-    const projectPathsList = payload.projectPaths.map(p => `- ${p}`).join('\n')
-    const rulesSection = payload.steeringRules?.length
-      ? payload.steeringRules.map(r => `- ${r}`).join('\n')
-      : '- No additional rules provided'
-
-    const specsDir = join(workingDir, 'docs', 'specs', payload.domain)
-    const reworkLogPath = join(workingDir, 'docs', 'specs', payload.domain, 'REWORK-LOG.md')
-
-    const reworkSection = buildReworkSection(reworkLogPath, payload.totalReworks, existsSync(reworkLogPath), 'always', context.config.agentRunner)
-    const tddSummary = this.buildTddSummary(payload)
-
-    return [
-      `## Objective`,
-      `Review the implementation for this feature as a Senior Tech Lead. Give an HONEST, EVIDENCE-BASED verdict on the code's real state; do not target a finding quota.`,
-      ``,
-      `<skill_context>`,
-      `Invoke the \`harness-kit:the-grumpy-tech-lead\` skill before evaluating openPoints.`,
-      `Mode: autonomous`,
-      `</skill_context>`,
-      ``,
-      `<react_workflow>`,
-      `- THOUGHT: Analyze the architectural contract and implementation for concrete flaws or bad practices.`,
-      `- ACTION: Inspect specific files and lines of code.`,
-      `- OBSERVATION: Confirm if the issue poses a real, verifiable impact before adding it to open points.`,
-      `</react_workflow>`,
-      ``,
-      EVALUATION_PRINCIPLE_TL,
-      ``,
-      `<strict_rules>`,
-      `- Execute autonomously without pausing or asking for confirmation`,
-      `- openPoints MUST contain 0–6 Socratic questions, each grounded in concrete code evidence and explaining the production impact; never write implementation directives`,
-      `- Do NOT force a CRITICAL/HIGH finding when none genuinely exists   an empty or low-severity-only openPoints list is expected for solid code`,
-      `- Each openPoint MUST start with [CRITICAL], [HIGH], [MEDIUM], or [LOW]`,
-      `- score must be a float in [0.00, 1.00] rounded to 2 decimals, computed from severity weights of REAL findings only`,
-      `</strict_rules>`,
-      ``,
-      `<validation_config>`,
-      `scoreThresholdTL: ${config.scoreThresholdTL}`,
-      `</validation_config>`,
-      ``,
-      `<rules>`,
-      rulesSection,
-      `</rules>`,
-      ``,
-      `<project_paths>`,
-      projectPathsList,
-      `</project_paths>`,
-      ``,
-      `<scope>`,
-      `\`\`\`markdown`,
-      (context.config.scope || '').trim(),
-      `\`\`\``,
-      `</scope>`,
-      ``,
-      `<expected_output>`,
-      `Write a raw JSON object to \`${specsDir}/TL.json\` and return the same raw object with no Markdown fences or prose:`,
-      `{`,
-      `  "featureId": "${payload.featureId}",`,
-      `  "score": 0.00,`,
-      `  "openPoints": [`,
-      `    "[CRITICAL|HIGH|MEDIUM|LOW] <file>:<line> — What prevents <failure mode>? Evidence: <observed code>. Impact: <production consequence>."`,
-      `  ],`,
-      `  "architectureTip": "Single actionable sentence recommending an architectural improvement"`,
-      `}`,
-      `Note: openPoints may be an empty array [] when no issue meets the evaluation_principle bar. An empty array with a high score is a fully valid response.`,
-      `</expected_output>`,
-      ``,
-      `<spec_sources>`,
-      `- Development log: \`${specsDir}/TDD-OUTPUT.json\` or \`git status -s\` to list all modified files in each project.`,
-      ...tddSummary,
-      ...this.buildSpecificationProvenance(specsDir),
-      `<development_handoff>`,
-      payload.developerHandoff ?? 'No developer handoff provided.',
-      `</development_handoff>`,
-      `Treat the developer handoff as navigation context only. Independently verify every claim against code and tests.`,
-      ...inlineOrReference('problem_space', payload.specsContent?.problemSpace, join(specsDir, '001-problem-space.md'), 'markdown', 'never', context.config.agentRunner),
-      ...inlineOrReference('context_map', payload.specsContent?.contextMap, join(specsDir, '002-context-map.md'), 'markdown', 'never', context.config.agentRunner),
-      ...inlineOrReference('tactical_design', payload.specsContent?.tacticalDesign, join(specsDir, '003-*-tactical-design.md'), 'markdown', 'always', context.config.agentRunner),
-      ...inlineOrReference('test_scenarios', payload.specsContent?.testScenarios, join(specsDir, '004-*-test-scenarios.md'), 'markdown', 'always', context.config.agentRunner),
-      `</spec_sources>`,
-      ``,
-      `<inputs>`,
-      ...buildDocsOrientationSection(payload.projectPaths, workingDir, undefined, undefined, context.config.agentRunner),
-      `<feature>`,
-      `Feature ID: ${payload.featureId}`,
-      `Title: ${payload.featureTitle}`,
-      `Domain: ${payload.domain}`,
-      `</feature>`,
-      ``,
-      ...reworkSection,
-      `</inputs>`,
-    ].join('\n')
-  }
-
-  private buildAdversarialQAPrompt(payload: ReviewPayload, context: Reviewontext, config: BootstrapConfig): string {
-    const workingDir = context.workingDir
-    const projectPathsList = payload.projectPaths.map(p => `- ${p}`).join('\n')
-    const rulesSection = payload.steeringRules?.length
-      ? payload.steeringRules.map(r => `- ${r}`).join('\n')
-      : '- No additional rules provided'
-
-    const specsDir = join(workingDir, 'docs', 'specs', payload.domain)
-    const reworkLogPath = join(workingDir, 'docs', 'specs', payload.domain, 'REWORK-LOG.md')
-
-    const reworkSection = buildReworkSection(reworkLogPath, payload.totalReworks, existsSync(reworkLogPath), 'always', context.config.agentRunner)
-    const tddSummary = this.buildTddSummary(payload)
-
-    return [
-      `## Objective`,
-      `Attempt to break this feature's implementation by probing edge cases, boundary faults, and security vulnerabilities that standard TDD might miss. Report only what you find in the CURRENT code; do not target a vulnerability quota.`,
-      ``,
-      `<skill_context>`,
-      `Invoke the \`harness-kit:adversarial-qa\` skill before starting.`,
-      `Mode: autonomous`,
-      `</skill_context>`,
-      ``,
-      `<react_workflow>`,
-      `- THOUGHT: Hypothesize security vulnerabilities, missing boundary tests, and edge cases.`,
-      `- ACTION: Probe the test scenarios and modified files for exploitability.`,
-      `- OBSERVATION: Validate if the code demonstrably fails the hypothesis before reporting it as a vulnerability.`,
-      `</react_workflow>`,
-      ``,
-      EVALUATION_PRINCIPLE_QA,
-      ``,
-      `<strict_rules>`,
-      `- Execute autonomously without pausing or asking for confirmation`,
-      `- Any HIGH or CRITICAL vulnerability triggers RETRY regardless of score   but only report HIGH/CRITICAL when exploitability is demonstrated, not assumed`,
-      `- Do NOT force a vulnerability or edge case finding when none genuinely exists   empty arrays with passedAdversarial: true is expected for solid code`,
-      `- score must be a float in [0.00, 1.00] rounded to 2 decimals`,
-      `</strict_rules>`,
-      ``,
-      `<validation_config>`,
-      `scoreThresholdAdv: ${config.scoreThresholdAdv}`,
-      `</validation_config>`,
-      ``,
-      `<rules>`,
-      rulesSection,
-      `</rules>`,
-      ``,
-      `<project_paths>`,
-      projectPathsList,
-      `</project_paths>`,
-      ``,
-      `<scope>`,
-      `\`\`\`markdown`,
-      (context.config.scope || '').trim(),
-      `\`\`\``,
-      `</scope>`,
-      ``,
-      `<expected_output>`,
-      `Write a raw JSON object to \`${specsDir}/QA.json\` and return the same raw object with no Markdown fences or prose:`,
-      `{`,
-      `  "featureId": "${payload.featureId}",`,
-      `  "score": 0.00,`,
-      `  "passedAdversarial": false,`,
-      `  "hasHighCriticalVuln": false,`,
-      `  "isCrashing": false,`,
-      `  "vulnerabilities": [`,
-      `    { "type": "SQL_INJECTION", "severity": "HIGH", "description": "Specific location and impact." }`,
-      `  ],`,
-      `  "edgeCasesMissed": ["Description of untested scenario from 004-*-test-scenarios.md or concrete failure vector"]`,
-      `}`,
-      `Allowed severity values: LOW, MEDIUM, HIGH, CRITICAL. Use a concise uppercase vulnerability type.`,
-      `Note: vulnerabilities and edgeCasesMissed may be empty arrays when nothing meets the evaluation_principle bar. In that case passedAdversarial should be true and hasHighCriticalVuln false.`,
-      `</expected_output>`,
-      ``,
-      `<spec_sources>`,
-      `- Development log: \`${specsDir}/TDD-OUTPUT.json\` or \`git status -s\` to list all modified files in each project.`,
-      ...tddSummary,
-      ...this.buildSpecificationProvenance(specsDir),
-      `<development_handoff>`,
-      payload.developerHandoff ?? 'No developer handoff provided.',
-      `</development_handoff>`,
-      `Treat the developer handoff as navigation context only. Independently verify every claim against code and tests.`,
-      ...inlineOrReference('problem_space', payload.specsContent?.problemSpace, join(specsDir, '001-problem-space.md'), 'markdown', 'never', context.config.agentRunner),
-      ...inlineOrReference('context_map', payload.specsContent?.contextMap, join(specsDir, '002-context-map.md'), 'markdown', 'never', context.config.agentRunner),
-      ...inlineOrReference('tactical_design', payload.specsContent?.tacticalDesign, join(specsDir, '003-*-tactical-design.md'), 'markdown', 'always', context.config.agentRunner),
-      ...inlineOrReference('test_scenarios', payload.specsContent?.testScenarios, join(specsDir, '004-*-test-scenarios.md'), 'markdown', 'always', context.config.agentRunner),
-      `</spec_sources>`,
-      ``,
-      `<inputs>`,
-      ...buildDocsOrientationSection(payload.projectPaths, workingDir, undefined, undefined, context.config.agentRunner),
-      `<feature>`,
-      `Feature ID: ${payload.featureId}`,
-      `Title: ${payload.featureTitle}`,
-      `Domain: ${payload.domain}`,
-      `</feature>`,
-      ``,
-      ...reworkSection,
-      `</inputs>`,
-    ].join('\n')
-  }
-
-  private buildTddSummary(payload: ReviewPayload): string[] {
-    const summary = payload.tddSummary
-    if (!summary) return []
-
-    return [
-      `<tdd_summary>`,
-      `Status: ${summary.status}`,
-      `Tests: ${summary.metrics.totalTests} total, ${summary.metrics.passed} passed, ${summary.metrics.failed} failed`,
-      `Coverage: ${summary.metrics.coverage}`,
-      `Modified files: ${summary.modifiedFiles.length > 0 ? summary.modifiedFiles.join(', ') : 'None reported'}`,
-      `Reworks: ${summary.reworksCount}`,
-      `Developer handoff: ${summary.developerHandoff ?? 'Not provided'}`,
-      `</tdd_summary>`,
-    ]
-  }
-
-  private buildSpecificationProvenance(specsDir: string): string[] {
-    return [
-      `<specification_provenance>`,
-      `- Domain-wide context: \`${join(specsDir, '001-problem-space.md')}\` and \`${join(specsDir, '002-context-map.md')}\`.`,
-      `- Project-specific contracts: files matching \`${join(specsDir, '003-*-tactical-design.md')}\` and \`${join(specsDir, '004-*-test-scenarios.md')}\`.`,
-      `- In concatenated 003/004 content, each \`<!-- File: ... -->\` marker identifies the owning project artifact. Match findings to that artifact and its project path.`,
-      `</specification_provenance>`,
-    ]
   }
 }

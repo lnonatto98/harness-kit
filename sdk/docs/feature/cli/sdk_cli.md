@@ -112,8 +112,9 @@ hrns run --reset
 | `--refine` | boolean | No | Enable interactive refinement | false |
 | `--skip-validation` | boolean | No | Skip Review phase (Phase C) | false |
 | `--skip-memory` | boolean | No | Skip Memory phase (Phase E) | false |
+| `--auto-evaluate-dreaming` | boolean | No | Dispatch Dream Evaluator for new hypotheses during Memory; enabled automatically in thinking and deep_thinking modes | false in other CLI modes |
 | `--skip-deploy` | boolean | No | Skip Deploy phase | false |
-| `--debug` | boolean | No | Enable debug output to stderr | false |
+| `--debug` | boolean | No | Enable debug output to stderr and preserve fresh Development and Review reports in `docs/specs/{domain}/.debug/` with timestamp and UUID filenames | false |
 
 ## BEST PRACTICES
 REQUIRED: Skip the reset wizard by providing at least one of `--scope`, `--path`, `--score`, or `--reworks`.

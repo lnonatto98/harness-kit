@@ -1,24 +1,25 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, existsSync, readFileSync } from 'fs'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync, appendFileSync, existsSync, readFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { HarnessOrchestrator } from '../../src/orchestrator/HarnessOrchestrator'
 import { FakeAgentRunner } from '../helpers/FakeAgentRunner'
 import { FileStateManager } from '../../src/file-state/FileStateManager'
 import { Complexity } from '../../src/orchestrator/types'
+import { AgentRunnerError, AgentRunnerErrorCode } from '../../src/agent-runner/AgentRunnerError'
 
 let tmpDir: string
 let productDir: string
 let fake: FakeAgentRunner
 
-function writeValidTddOutput(specDir: string): void {
+function writeValidTddOutput(specDir: string, reworksCount = 0, featureId = 'F001'): void {
   writeFileSync(join(specDir, 'TDD-OUTPUT.json'), JSON.stringify({
-    featureId: 'F001',
+    featureId,
     status: 'SUCCESS',
     metrics: { totalTests: 1, passed: 1, failed: 0, coverage: 1 },
     modifiedFiles: [],
     developerHandoff: 'Ready for review.',
-    reworksCount: 0,
+    reworksCount,
   }))
 }
 
@@ -63,7 +64,7 @@ function setupFullRun(options: {
 
   const specDir = join(tmpDir, 'docs', 'specs', 'sdk_core')
   writeValidSpecs(specDir)
-  writeValidTddOutput(specDir)
+  writeValidTddOutput(specDir, reworks)
 }
 
 beforeEach(() => {
@@ -78,6 +79,56 @@ afterEach(() => {
 })
 
 describe('T13 — HarnessOrchestrator REVIEW', () => {
+  it('marks a refused review as failed and reviews the next feature in the same domain', async () => {
+    setupFullRun()
+    appendFileSync(join(productDir, 'BACKLOG.md'),
+      '\n| F002 | Next feature | sdk_core | backend | 2 | F001 | 0 | - | - | NOT_STARTED |')
+    appendFileSync(join(productDir, 'DEVELOPMENT-STATE.md'),
+      '\n| F002 | T01 | sdk | next task | sdk_core | IMPLEMENTATION | NOT_STARTED |')
+
+    const fsm = new FileStateManager({ productDir, workingDir: tmpDir })
+    const run = fake.run.bind(fake)
+    const runner = vi.spyOn(fake, 'run').mockImplementation(async (invocation, options) => {
+      if (invocation.phaseKey === 'implementation') {
+        writeValidTddOutput(join(tmpDir, 'docs', 'specs', 'sdk_core'), Number(invocation.payload?.reworksCount), String(invocation.payload?.featureId))
+      }
+      if (invocation.phaseKey === 'review_adv' && fsm.loadBootstrapConfig().activeFeatureId === 'F001') {
+        throw new AgentRunnerError({
+          code: AgentRunnerErrorCode.SAFETY_POLICY_BLOCKED,
+          skill: invocation.skill ?? '',
+          phase: 'dispatch',
+          message: 'Provider blocked this request.',
+        })
+      }
+      return run(invocation, options)
+    })
+    const orchestrator = new HarnessOrchestrator({
+      scope: 'sdk_core',
+      projectPaths: [tmpDir],
+      agentRunner: fake,
+      skipDeploy: true,
+      productDir,
+      complexity: Complexity.AUTO,
+    }, { workingDir: tmpDir })
+
+    await orchestrator.run()
+
+    expect(fsm.loadBacklog()).toEqual([
+      expect.objectContaining({ id: 'F001', status: 'FAILED', reworks: 0, scoreTL: null, scoreAdv: null }),
+      expect.objectContaining({ id: 'F002', status: 'COMPLETED', scoreTL: 0.85, scoreAdv: 0.85 }),
+    ])
+    expect(fsm.loadBootstrapConfig()).toMatchObject({
+      reviewPolicyBlockedFeatures: ['F001'],
+      cycleCounter: { completedCycles: 2 },
+    })
+    const decisions = readFileSync(join(productDir, 'DECISIONS.md'), 'utf8')
+    expect(decisions).toMatch(/F001.*marked FAILED.*SAFETY_POLICY_BLOCKED/)
+    expect(decisions).not.toContain('Violations:')
+    expect(runner.mock.calls.map(([invocation]) => invocation.phaseKey)).toEqual([
+      'review_tl', 'review_adv', 'implementation', 'review_tl', 'review_adv', 'memory',
+    ])
+  })
+
   describe('TS-F-01: PASS on first attempt', () => {
     it('feature COMPLETED with correct scores after PASS', async () => {
       setupFullRun()
@@ -89,6 +140,7 @@ describe('T13 — HarnessOrchestrator REVIEW', () => {
         scope: 'sdk_core',
         projectPaths: [tmpDir],
         agentRunner: fake,
+        skipDeploy: true,
         productDir,
         complexity: Complexity.AUTO,
       }, { workingDir: tmpDir })
@@ -112,6 +164,7 @@ describe('T13 — HarnessOrchestrator REVIEW', () => {
         scope: 'sdk_core',
         projectPaths: [tmpDir],
         agentRunner: fake,
+        skipDeploy: true,
         productDir,
         complexity: Complexity.AUTO,
       }, { workingDir: tmpDir })
@@ -135,6 +188,7 @@ describe('T13 — HarnessOrchestrator REVIEW', () => {
         scope: 'sdk_core',
         projectPaths: [tmpDir],
         agentRunner: fake,
+        skipDeploy: true,
         productDir,
         complexity: Complexity.AUTO,
       }, { workingDir: tmpDir })
@@ -159,6 +213,7 @@ describe('T13 — HarnessOrchestrator REVIEW', () => {
         scope: 'sdk_core',
         projectPaths: [tmpDir],
         agentRunner: fake,
+        skipDeploy: true,
         productDir,
         complexity: Complexity.AUTO,
       }, { workingDir: tmpDir })
@@ -180,6 +235,7 @@ describe('T13 — HarnessOrchestrator REVIEW', () => {
         scope: 'sdk_core',
         projectPaths: [tmpDir],
         agentRunner: fake,
+        skipDeploy: true,
         productDir,
         complexity: Complexity.AUTO,
       }, { workingDir: tmpDir })
@@ -225,7 +281,7 @@ describe('T13 — HarnessOrchestrator REVIEW', () => {
         }
         if ((inv.skill ?? '').endsWith('tdd-orchestrator')) {
           tddCallCount++
-          writeValidTddOutput(join(tmpDir, 'docs', 'specs', 'sdk_core'))
+          writeValidTddOutput(join(tmpDir, 'docs', 'specs', 'sdk_core'), Number(inv.payload?.reworksCount ?? 0))
         }
         return origRun(inv)
       }
@@ -239,6 +295,7 @@ describe('T13 — HarnessOrchestrator REVIEW', () => {
         scope: 'sdk_core',
         projectPaths: [tmpDir],
         agentRunner: fake,
+        skipDeploy: true,
         productDir,
         complexity: Complexity.AUTO,
       }, { workingDir: tmpDir })
@@ -267,6 +324,7 @@ describe('T13 — HarnessOrchestrator REVIEW', () => {
         scope: 'sdk_core',
         projectPaths: [tmpDir],
         agentRunner: fake,
+        skipDeploy: true,
         productDir,
         complexity: Complexity.AUTO,
       }, { workingDir: tmpDir })
@@ -304,6 +362,7 @@ describe('T13 — HarnessOrchestrator REVIEW', () => {
         scope: 'sdk_core',
         projectPaths: [tmpDir],
         agentRunner: fake,
+        skipDeploy: true,
         productDir,
         complexity: Complexity.AUTO,
       }, { workingDir: tmpDir })
@@ -318,7 +377,7 @@ describe('T13 — HarnessOrchestrator REVIEW', () => {
           if (!existsSync(tddOutputPath)) {
             tddOutputDeleted = true
           }
-          writeValidTddOutput(join(tmpDir, 'docs', 'specs', 'sdk_core'))
+          writeValidTddOutput(join(tmpDir, 'docs', 'specs', 'sdk_core'), Number(inv.payload?.reworksCount ?? 0))
         }
         return origRun(inv)
       }
@@ -351,6 +410,7 @@ describe('T13 — HarnessOrchestrator REVIEW', () => {
         scope: 'sdk_core',
         projectPaths: [tmpDir],
         agentRunner: fake,
+        skipDeploy: true,
         productDir,
         complexity: Complexity.AUTO,
       }, { workingDir: tmpDir })

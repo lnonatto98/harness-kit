@@ -1,40 +1,28 @@
 ---
 name: tdd-orchestrator
-description: Orchestrates development workflow using Test-Driven Development (TDD) methodology. Coordinates between testing and development skills to ensure quality implementation. Guides the process from test creation to implementation, validation, and documentation updates, strictly following the project-specific guidelines defined in the ./docs/ folder.
+description: Run test-driven development in interactive sessions or under the autonomous orchestrator. Covers RED, GREEN, REFACTOR, final verification, and the handoff required by the selected mode.
 ---
 
-<execution_mode>
+# TDD Orchestrator
 
-## Mode Detection — Resolve Before Anything Else
+## Select the mode
 
-```
-IF invoked by autonomous-orchestrator:
-    mode = AUTONOMOUS
-    → Read ${featureId}, ${domain}, ${projectPaths}, and ${tasks} from runtime context
-    → Skip all interactive prompts
-    → Use docs/specs/${domain}/ as single source of truth
+- Use [Autonomous TDD](references/AUTONOMOUS.md) when invoked by the autonomous orchestrator or explicitly asked to run in autonomous mode.
+- Otherwise use [Interactive TDD](references/INTERACTIVE.md).
 
-IF invoked directly by human:
-    mode = INTERACTIVE
-    → Follow prompts and manual verification gates normally
-```
+Read the selected mode reference and follow the steps below. This document routes every phase; the mode-specific references supply the detailed procedures.
 
-</execution_mode>
+## Project context
 
----
-
-<context>
-
-## Project Context — Read Before Starting Any Flow
-
-### Fast-path Orientation (check first):
+### Fast-path orientation
 
 | Document | Purpose |
 |---|---|
 | `docs/.digest.md` | Executive summary of architecture pattern, layers, test framework, run commands, coverage thresholds |
 | `docs/.graph.json` | Complete relation graph index for 1-hop document lookup and dependency traversal |
+| `docs/business/intent.md` (if present) | Project purpose and business objectives used to check task alignment |
 
-*Note: If `docs/.digest.md` is present and provides complete stack/test commands, proceed directly. Fall back to reading full baseline documents below if `.digest.md` is missing or deeper technical context is required.*
+Read the intent in each owning project even when the digest covers the technical baseline. Use graph nodes of type `business` to select additional documents only when they affect the task, rules, or acceptance criteria. If the graph is missing or stale, look for relevant files directly under `docs/business/`. Business context informs the task; send material conflicts with the applicable specification to refinement. Fall back to the full ADRs below if the digest is missing or deeper technical context is required.
 
 ### Feature micrograph routing
 
@@ -43,18 +31,16 @@ After macro orientation:
 1. Match `${featureId}` and `${domain}` against `.graph.json` node IDs, titles, paths, and tags.
 2. Resolve the selected feature node's `related_docs`:
    - Read every document in `must_read`.
-   - Evaluate each `optional[].description` against `${tasks}`, current requirements, and rework findings when present.
+   - Evaluate each `optional[].description` against `${tasks}`, current requirements, and applicable task context.
    - Read only optional documents whose condition applies.
 3. Resolve document paths through `.graph.json` `nodes[]`.
-4. Read only frontmatter and top `graph` block from the selected `docs/feature/*.md`.
+4. Start with frontmatter and the top `graph` block of the selected document under `docs/feature/`.
 5. Validate every routed path exists. If any path is stale or feature node is absent, use `rg --files` plus targeted `rg` searches, then continue with discovered paths.
 6. RED phase: read relevant `test_files` first.
 7. GREEN phase: read relevant files in this order: `entrypoints`, `registration_files`, `reference_files`, then `code_files`.
 8. Read full feature prose only when implementation needs design context not present in digest, graph, specs, or routed code.
 
-Do not copy routing arrays into `.graph.json` or create another routing artifact.
-
-### Baseline documents (fallback / deep-dive):
+### Baseline documents
 
 | Document | Purpose |
 |---|---|
@@ -62,75 +48,34 @@ Do not copy routing arrays into `.graph.json` or create another routing artifact
 | `docs/adr/ARCHITECTURE.md` | Architectural guides, design patterns, code structure |
 | `docs/adr/TESTS.md` | Testing tools, frameworks, and adopted standards |
 
-### Mandatory documents (Autonomous Mode only):
+Keep feature routing in its existing documents. Do not copy routing arrays into `.graph.json` or create a second routing artifact.
 
-| Document | Purpose |
-|---|---|
-| `docs/specs/${domain}/003-*-tactical-design.md` | Ordered dev tasks, aggregates, value objects, domain services, persistence interfaces — **implementation blueprint** |
-| `docs/specs/${domain}/004-*-test-scenarios.md` | Pre-specified unit/integration/functional scenarios — **drives RED phase; do not invent test cases** |
-| `docs/specs/${domain}/REWORK-LOG.md` | Present only on retry — findings from previous validation to address |
+## Shared TDD workflow
 
-### Related documents:
-Use the selected feature node's `related_docs` from `.graph.json`.
+Keep a phase checkpoint in the task's existing session or run record with the task ID, current step, delegated agent IDs, returned results and evidence locators. Before advancing, check that the current step's required result has actually returned. In an interactive batch, finish Steps 5 and 6 for each delivery before starting the next delivery. A returned, verified selection with no applicable hypothesis or a documented future evaluation prerequisite completes dispatch for that delivery. A running delegation or an absent or invalid report keeps the phase pending and stops automatic advancement.
 
-- `must_read`: always load before implementation.
-- `optional`: load only when its `description` matches the current task or rework context.
-- Do not load unrelated optional documents.
+At any step, an unexpected test failure requires delegated diagnosis before editing production code, fixtures or assertions. Preserve the failing command and output and wait for the diagnosis before choosing a correction. Expected failures establishing RED proceed to GREEN. If diagnosis cannot be delegated, record the blocked phase and required action.
 
-</context>
+### Step 1 — RED
 
----
+For an ordinary interactive task, before the first edit or test run, preserve a reconstructible starting snapshot of the owning project (code, tests, specifications and relevant local changes, including untracked inputs). A commit is sufficient when it reproduces those inputs. Preserve the active hypothesis records as of that same point for later comparison of IDs, revisions, terms and origins. Keep both locators with the task/session ID until Step 6. Capture the records without exposing their contents to test selection. If capture is unavailable, record the gap and continue TDD. In a paired evaluation session, use the evaluator-provided starting copy and skip this capture.
 
-<retry_fast_path>
-
-## RETRY FAST-PATH (when REWORK-LOG.md exists)
-
-REQUIRED: When `docs/specs/${domain}/REWORK-LOG.md` is present, apply these optimizations:
-1. Read `REWORK-LOG.md` FIRST — extract all findings before any other action
-2. Prioritize Step 1 (RED) — write NEW failing tests for each finding immediately
-3. SKIP Step 5 (Update Documentation) until final validation passes
-4. SKIP Step 6 (Machine-Readable Output) until all tests pass — regenerate only at the end
-
-</retry_fast_path>
-
----
-
-<workflow>
-
-## TDD Workflow — Execute Steps in Order
-
-<step id="1" name="Write Tests — RED Phase">
-
-```
-AUTONOMOUS → translate the Given-When-Then scenarios relevant to `${tasks}` into executable test code
-INTERACTIVE → analyze requirement and identify what needs to be tested
-```
+After routing the feature and loading the applicable requirements, follow [Published guidance before RED](references/RED-GUIDANCE.md#published-guidance-before-red). Choose tests according to the selected mode.
 
 - Use test framework and commands from `.digest.md`; consult `docs/adr/TESTS.md` only when digest detail is missing or ambiguous
 - Create test structure (unit / integration / functional)
 - Write tests following AAA pattern (Arrange, Act, Assert)
 - Include positive and negative scenarios
-- **REWORK (if `REWORK-LOG.md` present)**: translate each vulnerability and missed edge case from `REWORK-LOG.md` into new failing test cases to ensure regression protection
-- **IRON LAW: verify test FAILS before proceeding**
+- Verify that each new or changed RED test fails for the expected reason before implementation.
 
-</step>
-
-<step id="2" name="Implement Code — GREEN + REFACTOR Phases">
-
-```
-AUTONOMOUS → implement only `${tasks}`, following their order and dependencies in 003-*-tactical-design.md
-INTERACTIVE → analyze newly created tests to understand exact requirements
-```
+### Step 2 — GREEN and REFACTOR
 
 - Implement **minimum code** to make tests pass — no over-engineering
-- **REWORK (if `REWORK-LOG.md` present)**: address all architectural questions, vulnerabilities, and open points listed in `REWORK-LOG.md` alongside tactical tasks
 - After GREEN: refactor to remove duplication and improve readability
 - Keep tests green throughout refactor
 - Follow constraints from `.digest.md`; consult `docs/adr/ARCHITECTURE.md` only when work crosses architectural boundaries or digest detail is insufficient
 
-</step>
-
-<step id="3" name="Run Tests">
+### Step 3 — Run tests
 
 Execute full test suite using verified command from `.digest.md`; fall back to `docs/adr/TESTS.md` when unavailable.
 
@@ -139,144 +84,30 @@ IF all tests pass → proceed to Step 4
 
 IF any test fails:
     1. Route diagnosis to the developer-debugging agent BEFORE attempting any fix
+       Wait for the diagnostic report and record its locator before changing code or tests.
     2. Follow 4 debugging phases: Root Cause → Pattern Analysis → Hypothesis → Implementation
     3. Fix production code through this tdd-orchestrator RED/GREEN/REFACTOR workflow
        IRON LAW: never change tests to force passing unless test was conceptually wrong
     4. Re-run tests → repeat until all pass
 ```
 
-</step>
+### Step 4 — Final validation
 
-<step id="4" name="Final Validation">
+Run the full suite one last time before declaring completion. Require all tests to pass and report the actual command and verified output. Follow [Evidence at final validation](references/RED-GUIDANCE.md#evidence-at-final-validation) for observed guidance decisions.
 
-- Execute this final validation gate **before declaring any completion**
-- Run full test suite one last time — check for regressions
-- Provide concrete evidence (actual test command output)
+### Step 5 — Interactive review and documentation
 
-```
-Task is COMPLETE only when: 100% tests pass WITH verified output evidence
-```
+If Dream Evaluator designated this session as a paired evaluation arm, return the first submission, observed RED evidence and validation result to the evaluator here. End the session before post-task delegation. For an autonomous arm, include any machine-readable output required by its caller in that submission.
 
-</step>
+In interactive mode only, after Step 4 passes, delegate and follow [Memory and Dreaming](references/MEMORY.md). Wait for its report; preserve the verified engineering result and identify any incomplete review. Then proceed to Step 6 even if the review is incomplete. In autonomous mode, skip this step; the autonomous caller owns post-acceptance review and documentation.
 
-<step id="5" name="Update Documentation">
+### Step 6 — Mode-specific completion
 
-INTERACTIVE mode only: when applicable, invoke `project-memory` to update:
-- OpenAPI/Swagger specs, GraphQL schemas, internal endpoint docs
-- Input/Output schemas, descriptions, HTTP status codes
-- The `docs/feature/{FEATURE_NAME}.md` file must be updated whenever a feature is created or updated.
+- **Interactive:** After Step 5, start a separate independent subagent and follow [Dream Evaluation](references/DREAM-EVALUATION.md). Wait for its report and report outcomes or pending actions before closing.
+- **Autonomous:** Follow [Machine-readable output](references/AUTONOMOUS.md#step-6--machine-readable-output) and return the handoff to the autonomous caller. Do not run the interactive Memory or Dream Evaluation procedures.
 
-> `project-memory` auto-creates baseline docs (`README.md`, `docs/adr/ARCHITECTURE.md`, `docs/adr/TESTS.md`) if missing.
+## Shared constraints
 
-</step>
-
-<step id="6" name="Machine-Readable Output">
-
-Only necessary for AUTONOMOUS mode. If using INTERACTIVE mode, skip this step. 
-
-In the case of AUTONOMOUS, save the structured JSON in `docs/specs/${domain}/TDD-OUTPUT.json`:
-
-```json
-{
-  "featureId": "string",
-  "status": "SUCCESS",
-  "metrics": {
-    "totalTests": 0,
-    "passed": 0,
-    "failed": 0,
-    "coverage": 0.00
-  },
-  "modifiedFiles": [
-    "relative/path/to/modified/file1.ts",
-    "relative/path/to/modified/file2.py"
-  ],
-  "reworksCount": 0
-}
-```
-
-`status` must be either `"SUCCESS"` or `"FAILED"`. Write `"SUCCESS"` only when the final test run has zero failures.
-
-</step>
-
-</workflow>
-
----
-
-<rules>
-
-## Rules of Conduct
-
-**✅ Do:**
-- Read `docs/.digest.md` and `docs/.graph.json` first if present; select one feature micrograph and follow its role-based paths before broad search
-- Verify routed files exist; use targeted `rg` discovery when metadata is stale or missing
-- Follow this skill's RED phase before writing any production code
-- Run tests after every change
-- Fix production code — never alter correct tests to force passing
-- Execute the final validation step before declaring completion
-- Invoke `project-memory` for new or changes in the project
-
-**❌ Don't:**
-- Skip mandatory orientation context or baseline docs in `docs/adr/`
-- Write production code before having failing, verified tests
-- Assume language, framework, or architecture without consulting docs
-- Run package installation commands automatically — always instruct the user
-- Declare "tests passed" without executed, verified output in the same message
-- Propose fixes for failing tests without first routing root-cause analysis to `developer-debugging`
-
-</rules>
-
----
-
-<manual_actions>
-
-## Manual User Actions
-
-The following must always be performed by the user — **never automate these**:
-
-| Trigger | Action Required |
-|---|---|
-| Dependency file changed (`package.json`, `requirements.txt`, `pom.xml`, `go.mod`) | Inform user of the install command to run |
-| New environment variables or virtualization needed | Instruct user to configure them |
-| Restricted environment | Provide exact terminal commands for user to execute |
-
-</manual_actions>
-
----
-
-<communication_protocol>
-
-## Console Output Format
-
-In INTERACTIVE mode, emit a status block at each step. In AUTONOMOUS mode, keep console output minimal and rely on `TDD-OUTPUT.json` as the machine-readable result.
-
-```
-📋 Step {N}: {Step Name} ({skill} — {phase})
-✅ / ⚠️ / ❌  {outcome or next action}
-```
-
-**Example sequence:**
-```
-📋 Step 1: Writing Tests (tdd-orchestrator — RED)
-✅ Tests written and verified failing — TESTS.md consulted
-
-📋 Step 2: Implementing Feature (tdd-orchestrator — GREEN + REFACTOR)
-✅ Minimal implementation complete; tests green; code refactored
-
-📋 Step 3: Running Tests
-⚠️  2 tests failed — routing diagnosis to developer-debugging...
-✅ Root cause identified — fixing via tdd-orchestrator
-
-📋 Step 3: Re-running Tests
-✅ All tests passed
-
-📋 Step 4: Final Validation (tdd-orchestrator)
-✅ [test output evidence] All tests passed — claim verified
-
-📋 Step 5: Updating Documentation (project-memory)
-✅ API contracts updated
-
-📋 Step 6: Machine-Readable Output
-✅ JSON report generated
-```
-
-</communication_protocol>
+- Run tests after every change. Keep correct tests intact when fixing production defects.
+- Resolve language, framework, and architecture from project documentation.
+- Package installations, new environment configuration, and virtualization are user actions. If a dependency file changes, provide the exact install command. In a restricted environment, provide the exact commands the user needs to run.

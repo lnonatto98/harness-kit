@@ -168,6 +168,80 @@ describe('CodexCLIRunner', () => {
     })
   })
 
+  it('should accept a completed turn after a non-fatal error item', async () => {
+    const mockOutputLines = [
+      '{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Deprecation warning"}}\n',
+      '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"Trace recorded"}}\n',
+      '{"type":"turn.completed","usage":{"input_tokens":150,"output_tokens":45}}\n',
+    ]
+
+    mockSpawn.mockReturnValue(new MockChildProcess(mockOutputLines) as any)
+    const runner = new CodexCLIRunner()
+
+    await expect(runner.run(invocation)).resolves.toMatchObject({
+      success: true,
+      raw: 'Trace recorded',
+    })
+  })
+
+  it.each([
+    { type: 'error', message: 'API request failed' },
+    { type: 'turn.failed', error: { message: 'API request failed' } },
+    { type: 'result', is_error: true, result: 'API request failed' },
+  ])('should report the actual error for $type after an agent message', async (event) => {
+    const mockOutputLines = [
+      '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Trace recorded"}}\n',
+      `${JSON.stringify(event)}\n`,
+    ]
+
+    mockSpawn.mockReturnValue(new MockChildProcess(mockOutputLines) as any)
+    const runner = new CodexCLIRunner()
+
+    await expect(runner.run(invocation)).rejects.toMatchObject({
+      code: AgentRunnerErrorCode.API_ERROR,
+      message: 'codex agent returned an error: API request failed',
+    })
+  })
+
+  it.each([
+    [0, 'This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.'],
+    [1, 'The RISK evaluation triggered a Cybersecurity safeguard.'],
+  ])('classifies a cybersecurity refusal with exit code %i', async (exitCode, message) => {
+    const events = [
+      { type: 'error', message },
+      { type: 'turn.failed', error: { message } },
+    ]
+    mockSpawn.mockReturnValue(new MockChildProcess(events.map(event => JSON.stringify(event) + '\n'), [], exitCode) as any)
+
+    await expect(new CodexCLIRunner().run(invocation)).rejects.toMatchObject({
+      code: 'SAFETY_POLICY_BLOCKED',
+      message: 'The provider blocked this request under its cybersecurity safeguards.',
+    })
+    expect(mockSpawn).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['Cybersecurity check unavailable', 'Risk evaluation unavailable'])(
+    'preserves the normal error when only one safety term is present: %s',
+    async message => {
+      const event = { type: 'turn.failed', error: { message } }
+      mockSpawn.mockReturnValue(new MockChildProcess([JSON.stringify(event) + '\n']) as any)
+
+      await expect(new CodexCLIRunner().run(invocation)).rejects.toMatchObject({
+        code: AgentRunnerErrorCode.API_ERROR,
+      })
+    },
+  )
+
+  it('does not classify a provider message quoted in an agent response as a refusal', async () => {
+    const text = 'This content was flagged for possible cybersecurity risk.'
+    const event = { type: 'item.completed', item: { type: 'agent_message', text } }
+    mockSpawn.mockReturnValue(new MockChildProcess([JSON.stringify(event) + '\n'], [], 1) as any)
+
+    await expect(new CodexCLIRunner().run(invocation)).rejects.toMatchObject({
+      code: AgentRunnerErrorCode.UNKNOWN_ERROR,
+    })
+  })
+
   it('should handle ENOENT error when codex CLI is not found', async () => {
     const mockError: NodeJS.ErrnoException = new Error('spawnSync ENOENT')
     mockError.code = 'ENOENT'

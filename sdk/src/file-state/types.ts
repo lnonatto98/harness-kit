@@ -58,6 +58,7 @@ export interface BootstrapConfig {
   }
   currentPhase?: string
   activeFeatureId?: string | null
+  reviewPolicyBlockedFeatures?: string[]
   steeringRules?: SteeringRulesConfig
 }
 
@@ -84,4 +85,15 @@ export function createDefaultSteeringRules(initialRules?: string): SteeringRules
     state_check: [],
     memory: []
   }
+}
+export interface RefinementEvidence {
+  id: number
+  question: string
+  answer: string
+  recommendation?: string
+  context?: string
+  category?: 'business' | 'setup'
+  humanStatement?: string
+  answeredBy: 'human' | 'unresolved'
+  status: 'Human validated' | 'Deferred' | 'Unknown'
 }
